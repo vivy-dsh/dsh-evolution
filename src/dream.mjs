@@ -1,4 +1,8 @@
-/** AutoDream domain state. Superagent owns admission, execution and retries. */
+/**
+ * AutoDream domain state. Evolution owns the whole chain: the eligibility gate, the frozen snapshot,
+ * the refinement Session (`dream-session.mjs` creates it the way upstream's webhook path does) and the
+ * journal every later call is authorized against. No admission pipeline sits in front of it.
+ */
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile, rename, rm, open } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
@@ -6,6 +10,10 @@ import { resolveSubject } from '../../_shared/subject.mjs'
 import { callComponent } from '../../_shared/ipc.mjs'
 
 export const DREAM_DEFAULTS = Object.freeze({ enabled: true, cooldownHours: 24, minSessions: 5, minPrimaryEvents: 10 })
+/** How often the schedule re-reads the gate. The early gate is one journal read, so a tick is cheap. */
+export const DREAM_CHECK_INTERVAL_MS = 15 * 60 * 1000
+/** How long one refinement may run before it stops holding the gate: a stuck Session, not a retry loop. */
+export const DREAM_RUN_TIMEOUT_MS = 2 * 60 * 60 * 1000
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 // Must match the SkillOwner's assetDigest wire contract.
 const assetDigest = value => {
@@ -16,6 +24,15 @@ const assetDigest = value => {
 const clone = value => structuredClone(value)
 function refuse(message, code = 'EVOLUTION_DREAM_REFUSED') { throw Object.assign(new Error(message), { code }) }
 const terminal = run => ['completed', 'completed_rejected'].includes(run.phase)
+/** A run still expected to make progress: neither settled nor given up on after its deadline. */
+const live = run => !terminal(run) && !run.timedOutAt
+/** A request still holding the one-run gate: launched, inside its deadline, and not settled by its run. */
+const inFlight = (request, state, now) => {
+  if (!['launching', 'running'].includes(request.status)) return false
+  if (request.deadlineAt && Date.parse(request.deadlineAt) <= now) return false
+  const run = state.runs.find(run => run.requestId === request.id)
+  return !run || live(run)
+}
 const writes = new Map()
 
 /** Atomic, installation/subject-scoped manifest, with an OS-process lock. No model or asset bodies in this journal. */
@@ -114,15 +131,78 @@ export async function scanDreamEvidence(ctx, { sessionId, crossSession = true } 
 export function dreamGate(state, snapshot, now = Date.now()) {
   const consumed = new Set(state.consumed), refs = snapshot.refs.filter(ref => !consumed.has(ref.id))
   const sessionCount = new Set(refs.map(ref => ref.sessionId)).size, primaryEventCount = refs.length
+  // A completed run starts the cooldown, and so does a failed attempt: otherwise a run that dies
+  // without completing would be retried by the next tick for as long as the process lives.
+  const anchor = [state.lastCompletedAt, state.lastAttemptAt].filter(Boolean).sort().at(-1)
   let reason = 'eligible'
   if (!state.config.enabled) reason = 'disabled'
-  else if (state.lastCompletedAt && now - Date.parse(state.lastCompletedAt) < state.config.cooldownHours * 3600000) reason = 'cooldown'
+  else if (anchor && now - Date.parse(anchor) < state.config.cooldownHours * 3600000) reason = 'cooldown'
   else if (sessionCount < state.config.minSessions) reason = 'insufficient_sessions'
   else if (primaryEventCount < state.config.minPrimaryEvents) reason = 'insufficient_evidence'
   return { at: new Date(now).toISOString(), eligible: reason === 'eligible', reason, sessionCount, primaryEventCount }
 }
 
-export function createDreamService({ home, ctx, env = process.env, now = () => Date.now(), fetchImpl = fetch, scan = options => scanDreamEvidence(ctx, options), owner = (name, path, body) => callComponent({ home, name, path, body }) }) {
+/** An event digest is 64 lowercase hex; a ref id is exactly `event:` plus that digest. */
+const DIGEST = /^[a-f0-9]{64}$/
+/**
+ * Rewrite `event:<seq>:<digest>` to `event:<digest>` when the digest names a frozen ref. The sequence
+ * number is how a listing numbers events, never part of the id, so a reader that copies it back is
+ * repaired instead of rejected; anything whose digest is not frozen keeps its shape and gets reported.
+ */
+const canonicalRef = (id, known) => {
+  const match = typeof id === 'string' ? /^event:\d+:(.+)$/.exec(id) : null
+  return match && known.has(`event:${match[1]}`) ? `event:${match[1]}` : id
+}
+/** One plan with every citable id normalized, so validation and the stored digest read the same ids. */
+function normalizePlanRefs(proposal, known) {
+  let repaired = 0
+  const refs = list => Array.isArray(list) ? list.map(id => { const next = canonicalRef(id, known); if (next !== id) repaired++; return next }) : list
+  const mapped = (list, change) => Array.isArray(list) ? list.map(item => item && typeof item === 'object' ? change(item) : item) : list
+  const plan = proposal && typeof proposal === 'object' ? {
+    ...proposal,
+    factCards: mapped(proposal.factCards, card => ({ ...card, refs: refs(card.refs) })),
+    coverage: refs(proposal.coverage),
+    candidates: mapped(proposal.candidates, candidate => ({ ...candidate, refs: refs(candidate.refs) })),
+  } : proposal
+  return { plan, repaired }
+}
+/**
+ * The first concrete defect in a submitted plan, named precisely enough to fix that item. A plan may
+ * legitimately carry coverage without candidates (an analyzed no-op), so candidates are never required.
+ * @returns {string|null} the refusal text, or null when the plan may be frozen.
+ */
+function planDefect(proposal, snapshot) {
+  const known = new Map((snapshot?.refs ?? []).map(ref => [ref.id, ref]))
+  const example = sessionId => (snapshot?.refs ?? []).filter(ref => ref.sessionId === sessionId).slice(0, 2).map(ref => ref.id).join(' or ')
+  if (!proposal || !Array.isArray(proposal.factCards) || !Array.isArray(proposal.coverage) || !Array.isArray(proposal.candidates) || !proposal.coverage.length) return 'Plan needs factCards/coverage/candidates arrays and at least one coverage id (an empty candidates array is allowed)'
+  for (const [index, card] of proposal.factCards.entries()) {
+    if (!card?.sessionId) return `Fact card #${index} needs sessionId`
+    if (!Array.isArray(card.refs) || !card.refs.length) return `Fact card #${index} (session ${card.sessionId}) cites no refs; a card must cite the refs it actually read`
+    for (const id of card.refs) {
+      const ref = known.get(id)
+      if (!ref) return `Fact card #${index} cites "${id}": not a frozen ref id. An id is exactly "event:" + 64 hex, and the seq number in evidence output is not part of it${example(card.sessionId) ? `; from ${card.sessionId} use e.g. ${example(card.sessionId)}` : ''}`
+      if (ref.sessionId !== card.sessionId) return `Fact card #${index} cites "${id}" which belongs to ${ref.sessionId}, not ${card.sessionId}`
+    }
+  }
+  const inspected = new Set(proposal.factCards.flatMap(card => card.refs))
+  for (const id of proposal.coverage) {
+    if (!known.has(id)) return `Coverage cites "${id}": not a frozen ref id`
+    if (!inspected.has(id)) return `Coverage cites "${id}" which no fact card inspected; cite it on the card that read it`
+  }
+  for (const [index, candidate] of proposal.candidates.entries()) {
+    const label = candidate?.kind === 'skill' ? `skill:${candidate.skillId ?? '?'}` : String(candidate?.kind)
+    if (!['skill', 'persona'].includes(candidate?.kind)) return `Candidate #${index} needs kind "skill" or "persona"`
+    if (!Array.isArray(candidate.refs) || !candidate.refs.length) return `Candidate #${index} (${label}) has no refs array; a candidate must cite covered ids, e.g. ${proposal.coverage[0]}`
+    for (const id of candidate.refs) if (!proposal.coverage.includes(id)) return `Candidate #${index} cites "${id}" which is not in coverage`
+    if (candidate.kind === 'skill' && (!candidate.skillId || !candidate.entry || !(candidate.expectedDigest === null || typeof candidate.expectedDigest === 'string' && DIGEST.test(candidate.expectedDigest)))) return `Candidate #${index} (${label}) needs skillId, entry and expectedDigest (null for a new skill)`
+    if (candidate.kind === 'persona' && (!candidate.files || !Number.isInteger(candidate.expectedBaseRevision) || !candidate.expectedDraftDigest || typeof candidate.summary !== 'string' || !candidate.summary.trim())) return `Candidate #${index} (${label}) needs summary, files and baseline revision/digest`
+  }
+  const skills = proposal.candidates.filter(candidate => candidate.kind === 'skill').map(candidate => candidate.skillId)
+  if (new Set(skills).size !== skills.length) return `A Dream plan may update each skill only once: ${skills.find((id, index) => skills.indexOf(id) !== index)}`
+  return null
+}
+
+export function createDreamService({ home, ctx, env = process.env, now = () => Date.now(), fetchImpl = fetch, scan = options => scanDreamEvidence(ctx, options), owner = (name, path, body) => callComponent({ home, name, path, body }), launch, abandon = async () => {} }) {
   let journal, subjectId
   const operations = new Map()
   async function serialized(key, operation) {
@@ -132,14 +212,6 @@ export function createDreamService({ home, ctx, env = process.env, now = () => D
     try { return await pending } finally { if (operations.get(key) === pending) operations.delete(key) }
   }
   const ready = async () => { subjectId ??= await resolveSubject({ env, webServer: ctx.webServer, fetchImpl }); journal ??= new DreamJournal(home, subjectId); return journal }
-  const api = async (path, body) => {
-    const response = await fetchImpl(`http://127.0.0.1:${ctx.webServer.port}/orchestrator/api/${path}`, {
-      method: body === undefined ? 'GET' : 'POST', headers: { 'x-orchestrator-request': '1', ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10000),
-    })
-    if (!response.ok) refuse(`Superagent ${path} returned HTTP ${response.status}`)
-    return response.json()
-  }
   const timestamp = () => new Date(now()).toISOString()
   async function status() {
     await ready()
@@ -170,10 +242,21 @@ export function createDreamService({ home, ctx, env = process.env, now = () => D
       return { ok: true, config: state.config }
     })
   }
+  /** A Session title that reads like a moment in local time, e.g. `自动精炼 2026-11-13 03:15`. */
+  function stampOf(iso) {
+    const at = new Date(iso), pad = value => String(value).padStart(2, '0')
+    return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`
+  }
+  /** The Workspace the Session is attached to: the first source session's, or the registry's first. */
+  function workspacePathOf(item) {
+    const source = (item.snapshot?.sessions ?? []).find(session => session.workspace)?.workspace
+    return source ?? ctx.get('workspaceRegistry')?.list()?.[0]?.path
+  }
   async function request({ mode = 'manual', sessionId, crossSession = false, instructions = '' } = {}) {
     if (!['automatic', 'manual'].includes(mode)) refuse('Invalid Dream mode')
     if (typeof instructions !== 'string' || instructions.length > 8000) refuse('Refine instructions must be text up to 8000 characters')
     if (mode === 'manual' && !crossSession && !sessionId) refuse('Manual refine requires current sessionId or explicit crossSession')
+    if (!launch) refuse('Dream Session launcher unavailable')
     await ready()
     if (mode === 'automatic') {
       const early = dreamGate(await journal.read(), { refs: [] }, now())
@@ -183,6 +266,9 @@ export function createDreamService({ home, ctx, env = process.env, now = () => D
     const created = await journal.update(state => {
       const gate = dreamGate(state, snapshot, now()); state.lastCheck = gate
       if (mode === 'automatic' && !gate.eligible) return { skipped: true, reason: gate.reason }
+      // One refinement at a time: a request still inside its deadline holds the gate whatever its
+      // snapshot, so two ticks can never own two Sessions over the same evidence.
+      if (state.requests.some(item => inFlight(item, state, now()))) return { skipped: true, reason: 'in_progress' }
       const consumed = new Set(state.consumed)
       snapshot.refs = snapshot.refs.filter(ref => !consumed.has(ref.id))
       snapshot.sessions = snapshot.sessions.filter(session => snapshot.refs.some(ref => ref.sessionId === session.sessionId))
@@ -190,34 +276,52 @@ export function createDreamService({ home, ctx, env = process.env, now = () => D
       const snapshotDigest = hash(snapshot)
       const instructionsDigest = hash(instructions)
       const existing = state.requests.find(item => item.snapshotDigest === snapshotDigest && item.instructionsDigest === instructionsDigest && item.mode === mode && item.status !== 'filtered')
-      if (existing) return existing
-      const item = { id: `dream_${randomUUID()}`, mode, sessionId, crossSession, status: 'submitting', snapshotDigest, instructionsDigest, snapshot, createdAt: timestamp() }
+      if (existing) return { ...existing, reused: true }
+      const item = { id: `dream_${randomUUID()}`, mode, sessionId, crossSession, status: 'launching', agentSessionId: null, snapshotDigest, instructionsDigest, snapshot, createdAt: timestamp(), deadlineAt: new Date(now() + DREAM_RUN_TIMEOUT_MS).toISOString() }
       state.requests.push(item); state.lastAttemptAt = item.createdAt
       return item
     })
-    if (created.skipped || created.status === 'submitted') return created
-    const text = `Use the diva-dream skill. Refine source evidence request ${created.id}. This Ticket's Session has no shell or file tools: drive the run with the dream_refine tool (claim, evidence, baseline, plan, execute, status). Read the frozen material in pages, create per-session fact cards with immutable refs, synthesize across sessions, then submit the plan with dream_refine plan. Persona changes create user-review proposals; skill changes become owner candidates that a human approves in the panel. Report blocked infrastructure honestly. No self-evolution outside this request.${instructions ? `\nUser refine focus (does not change publication authority): ${instructions}` : ''}`
-    const receipt = await api('inputs', { subjectId, sourceId: 'local', externalEventId: created.id, dedupeKey: created.id, layer: 'evolution', human: mode === 'manual', payload: { text }, provenance: { actor: mode === 'automatic' ? 'autodream' : 'manual-refine', note: `Frozen source snapshot ${created.snapshotDigest}` } })
+    if (created.skipped || created.reused) return created
+    const text = `Use the diva-dream skill. Refine source evidence request ${created.id}. This Session has no shell or file tools: drive the run with the dream_refine tool (claim, evidence, baseline, plan, execute, status). Read the frozen material in pages, create per-session fact cards with immutable refs, synthesize across sessions, then submit the plan with dream_refine plan. Persona changes create user-review proposals; skill changes become owner candidates that a human approves in the panel. Report blocked infrastructure honestly. No self-evolution outside this request.${instructions ? `\nUser refine focus (does not change publication authority): ${instructions}` : ''}`
+    let launched
+    try {
+      const workspacePath = workspacePathOf(created)
+      if (!workspacePath) refuse('No registered Workspace can host the Dream Session')
+      launched = await launch({ requestId: created.id, workspacePath, title: `${mode === 'automatic' ? '自动精炼' : '手动精炼'} ${stampOf(created.createdAt)}`, prompt: text })
+    } catch (error) {
+      await journal.update(state => {
+        const item = state.requests.find(item => item.id === created.id)
+        if (!item) return null
+        item.status = 'failed'; item.lastError = String(error?.message ?? error)
+        return null
+      })
+      throw error
+    }
     return journal.update(state => {
       const item = state.requests.find(item => item.id === created.id)
-      item.inputId = receipt.triggerId; item.status = receipt.outcome === 'filtered' ? 'filtered' : 'submitted'; item.inputReceipt = receipt
+      if (!item) return null
+      item.agentSessionId = launched.sessionId; item.status = 'running'; delete item.lastError
       return item
     })
   }
-  async function authorize({ ticketId, subjectId: requestedSubject, requestId, scope, skillId, entryDigest, expectedDigest, evidenceRefs, filesDigest, expectedBaseRevision, expectedDraftDigest, evidenceIds, summary } = {}) {
+  /**
+   * Authorize one Dream operation against the journal. A Session call is bound by its own id; an owner
+   * callback passes only `requestId`, and the frozen-plan match below is what proves it may stage.
+   * Every owner call re-authorizes, so a candidate can never outlive the plan that produced it.
+   */
+  async function authorize({ sessionId, subjectId: requestedSubject, requestId, scope, skillId, entryDigest, expectedDigest, evidenceRefs, filesDigest, expectedBaseRevision, expectedDraftDigest, evidenceIds, summary } = {}) {
     await ready()
     if (requestedSubject && requestedSubject !== subjectId) refuse('Dream subject mismatch')
-    if (!ticketId || !/^[a-zA-Z0-9_-]+$/.test(ticketId)) refuse('Ticket ID required')
-    const state = await journal.read(), ticket = await api(`tickets/${encodeURIComponent(ticketId)}`)
-    const liveSubject = await api('subject')
-    if (liveSubject.subjectId !== subjectId || (ticket.subjectId && ticket.subjectId !== subjectId)) refuse('Live Ticket installation subject mismatch')
-    const mandateSubject = ticket.mandate?.basis?.scope?.subjectId
-    if (mandateSubject && mandateSubject !== subjectId) refuse('Ticket mandate subject mismatch')
-    const item = state.requests.find(item => (!requestId || item.id === requestId) && item.inputId && ticket.inputs?.some(input => input.triggerId === item.inputId || input.trigger?.id === item.inputId))
-    const assignment = ticket.assignments?.at(-1)
-    if (!item || ticket.paused || !assignment || assignment.state !== 'running' || ticket.state !== 'open' || ticket.ended || !ticket.mandate?.scope || !ticket.mandate?.policyVersion) refuse('No live Ticket mandate/assignment owns this Dream Input')
+    const state = await journal.read()
+    // A Session call is bound by its own id; an owner callback has no Session and names its scope.
+    if (!sessionId && !scope) refuse('Dream authorization requires a Session or an owner scope')
+    const item = sessionId
+      ? state.requests.find(candidate => candidate.agentSessionId === sessionId && (!requestId || candidate.id === requestId))
+      : state.requests.find(candidate => candidate.id === requestId)
+    if (!item) refuse('No Dream request owns this call')
+    if (requestId && item.id !== requestId) refuse('Dream request mismatch')
+    if (item.status !== 'running') refuse('Dream request is not running')
     const run = state.runs.find(run => run.requestId === item.id)
-    if (run && run.ticketId !== ticketId) refuse('Dream request already belongs to another Ticket')
     if (scope === 'skill:stage') {
       const index = run?.plan?.candidates.findIndex(candidate => candidate.kind === 'skill' && candidate.skillId === skillId && candidate.entryDigest === entryDigest && candidate.expectedDigest === expectedDigest)
       if (index === undefined || index < 0) refuse('Exact skill entry absent from frozen Dream plan')
@@ -225,7 +329,7 @@ export function createDreamService({ home, ctx, env = process.env, now = () => D
       const canonicalRefs = refs => assetDigest([...refs].sort((a, b) => String(a?.id).localeCompare(String(b?.id))))
       if (!Array.isArray(evidenceRefs) || canonicalRefs(evidenceRefs) !== canonicalRefs(plannedRefs)) refuse('Skill evidence provenance does not match frozen source references')
       if (terminal(run)) refuse('Dream run already settled')
-    } else if (scope?.startsWith('skill:')) refuse('Skill publication is decided by a human in the owner panel, not by this Ticket')
+    } else if (scope?.startsWith('skill:')) refuse('Skill publication is decided by a human in the owner panel, not by this request')
     if (scope === 'persona:stage') {
       const exact = run?.plan?.candidates.some(candidate => candidate.kind === 'persona' && candidate.filesDigest === filesDigest && candidate.expectedBaseRevision === expectedBaseRevision && candidate.expectedDraftDigest === expectedDraftDigest && candidate.summaryDigest === hash(summary ?? '') && hash([...new Set(candidate.refs)].sort()) === hash([...new Set(evidenceIds ?? [])].sort()))
       if (!exact || terminal(run)) refuse('Exact persona candidate absent from active frozen Dream plan')
@@ -236,7 +340,7 @@ export function createDreamService({ home, ctx, env = process.env, now = () => D
     const auth = await authorize(body)
     return journal.update(state => {
       let run = state.runs.find(run => run.requestId === auth.requestId)
-      if (!run) { run = { id: `run_${randomUUID()}`, requestId: auth.requestId, ticketId: body.ticketId, phase: 'planning', coverage: [], candidates: [], createdAt: timestamp() }; state.runs.push(run) }
+      if (!run) { run = { id: `run_${randomUUID()}`, requestId: auth.requestId, phase: 'planning', coverage: [], candidates: [], createdAt: timestamp(), deadlineAt: new Date(now() + DREAM_RUN_TIMEOUT_MS).toISOString() }; state.runs.push(run) }
       return { run, request: state.requests.find(item => item.id === auth.requestId) }
     })
   }
@@ -261,26 +365,20 @@ export function createDreamService({ home, ctx, env = process.env, now = () => D
   }
   async function plan(body) {
     const auth = await authorize(body)
+    /** The normalized proposal the run froze, so staging sends the same ids the plan recorded. */
+    let proposal
     const frozen = await journal.update(state => {
       const run = state.runs.find(run => run.requestId === auth.requestId)
       if (!run) refuse('Claim run first')
       if (terminal(run)) refuse('Completed Dream plans are immutable')
       if (!run.snapshotReadAt) refuse('Read the frozen evidence before planning')
       const item = state.requests.find(item => item.id === auth.requestId), known = new Set(item.snapshot.refs.map(ref => ref.id))
-      const proposal = body.plan
-      if (!proposal || !Array.isArray(proposal.coverage) || !proposal.coverage.length || !Array.isArray(proposal.candidates) || !Array.isArray(proposal.factCards)) refuse('Plan needs nonempty factCards/coverage and candidates')
-      for (const card of proposal.factCards) if (!card.sessionId || !Array.isArray(card.refs) || !card.refs.length || card.refs.some(id => !known.has(id) || !item.snapshot.refs.some(ref => ref.id === id && ref.sessionId === card.sessionId))) refuse('Fact card needs source-session refs')
-      const cardRefs = new Set(proposal.factCards.flatMap(card => card.refs))
-      if (proposal.coverage.some(id => !known.has(id) || !cardRefs.has(id))) refuse('Coverage requires inspected fact cards')
-      for (const candidate of proposal.candidates) {
-        if (!['skill', 'persona'].includes(candidate.kind) || !Array.isArray(candidate.refs) || !candidate.refs.length || candidate.refs.some(id => !proposal.coverage.includes(id))) refuse('Candidate needs covered primary refs')
-        if (candidate.kind === 'skill' && (!candidate.skillId || !candidate.entry || !(candidate.expectedDigest === null || typeof candidate.expectedDigest === 'string' && /^[a-f0-9]{64}$/.test(candidate.expectedDigest)))) refuse('Skill candidate needs entry and baseline digest')
-        if (candidate.kind === 'persona' && (!candidate.files || !Number.isInteger(candidate.expectedBaseRevision) || !candidate.expectedDraftDigest || typeof candidate.summary !== 'string' || !candidate.summary.trim())) refuse('Persona candidate needs summary, files and baseline revision/digest')
-      }
+      const { plan: normalized, repaired } = normalizePlanRefs(body.plan, known)
+      proposal = normalized
+      const defect = planDefect(proposal, item.snapshot)
+      if (defect) refuse(defect)
       const digest = hash(proposal)
       if (run.planDigest && run.planDigest !== digest) refuse('Plan is frozen; create another authorized request to change it')
-      // Candidate bytes belong only to asset owners. The coordinator holds immutable refs/digests.
-      if (new Set(proposal.candidates.filter(c => c.kind === 'skill').map(c => c.skillId)).size !== proposal.candidates.filter(c => c.kind === 'skill').length) refuse('A Dream plan may update each skill only once')
       run.plan = {
         factCards: proposal.factCards.map(card => ({ sessionId: card.sessionId, refs: card.refs, digest: hash(card) })),
         coverage: proposal.coverage,
@@ -290,22 +388,33 @@ export function createDreamService({ home, ctx, env = process.env, now = () => D
           ...(candidate.kind === 'persona' ? { filesDigest: hash(Object.fromEntries(Object.keys(candidate.files).sort().map(key => [key, candidate.files[key]]))), expectedBaseRevision: candidate.expectedBaseRevision, expectedDraftDigest: candidate.expectedDraftDigest, summaryDigest: hash(candidate.summary ?? '') } : {}),
         })),
       }
-      run.planDigest = digest; run.phase = 'staging'
+      run.planDigest = digest
+      if (repaired) run.planRepairs = repaired
+      // Coverage without candidates is an analyzed no-op: nothing exists to stage, so settling here is
+      // what keeps a finished refinement from holding the only slot until its deadline.
+      if (!proposal.candidates.length) {
+        run.phase = 'completed'; run.completedAt = timestamp()
+        state.lastCompletedAt = run.completedAt
+        run.coverage = [...new Set([...run.coverage, ...proposal.coverage])]
+        state.consumed = [...new Set([...state.consumed, ...proposal.coverage])]
+        return run
+      }
+      run.phase = 'staging'
       return run
     })
+    if (!frozen.plan.candidates.length) return frozen
     const item = (await journal.read()).requests.find(item => item.id === auth.requestId)
-    for (let index = 0; index < body.plan.candidates.length; index++) {
-      const candidate = body.plan.candidates[index], key = `${frozen.id}:${index}`
+    for (let index = 0; index < proposal.candidates.length; index++) {
+      const candidate = proposal.candidates[index], key = `${frozen.id}:${index}`
       const prior = (await journal.read()).runs.find(run => run.id === frozen.id).candidates[index]
       if (prior?.ownerCandidateId) continue
       await authorize(body)
       try {
-        // The owner re-authorizes against Evolution. Without the bound request id that
-        // lookup falls back to "the first request this Ticket owns", so a Ticket with
-        // an older Dream Input would authorize the wrong run and refuse this plan.
+        // The owner re-authorizes against Evolution with the same request id, so the run that
+        // staged the candidate is the run the plan was frozen for.
         const staged = candidate.kind === 'skill'
-          ? await owner('harness', '/candidates', { ...candidate, subjectId, ticketId: frozen.ticketId, requestId: auth.requestId, evidenceRefs: candidate.refs.map(id => item.snapshot.refs.find(ref => ref.id === id)), idempotencyKey: key })
-          : await owner('laputa', '/candidates/stage', { ...candidate, subjectId, ticketId: frozen.ticketId, requestId: auth.requestId, evidenceIds: candidate.refs, idempotencyKey: key })
+          ? await owner('harness', '/candidates', { ...candidate, subjectId, requestId: auth.requestId, evidenceRefs: candidate.refs.map(id => item.snapshot.refs.find(ref => ref.id === id)), idempotencyKey: key })
+          : await owner('laputa', '/candidates/stage', { ...candidate, subjectId, requestId: auth.requestId, evidenceIds: candidate.refs, idempotencyKey: key })
         if (!staged?.candidateId) refuse('Owner did not return a candidate receipt')
         const ownerRef = Object.fromEntries(['candidateId', 'skillId', 'bundleDigest', 'baselineDigest', 'candidateDigest', 'personaId', 'baseRevision', 'status'].filter(key => staged[key] !== undefined).map(key => [key, staged[key]]))
         await updateRun(frozen.id, run => { run.candidates[index] = { kind: candidate.kind, refs: candidate.refs, status: 'staged', idempotencyKey: key, ownerCandidateId: staged.candidateId, ownerRef } })
@@ -352,8 +461,28 @@ export function createDreamService({ home, ctx, env = process.env, now = () => D
       r.coverage = [...new Set([...r.coverage, ...r.plan.coverage])]; s.consumed = [...new Set([...s.consumed, ...r.coverage])]
     })
   }
-  return { status, config, request, authorize, claim, evidence,
-    plan: body => serialized(body.requestId, () => plan(body)), execute: body => serialized(body.requestId, () => execute(body)),
+  /** Settle requests that outlived their deadline, so a stuck Session cannot hold the gate or a model slot. */
+  async function maintain() {
+    await ready()
+    const expired = (await journal.update(state => state.requests.filter(item => ['launching', 'running'].includes(item.status) && item.deadlineAt && Date.parse(item.deadlineAt) <= now()).map(item => {
+      const run = state.runs.find(run => run.requestId === item.id)
+      // A run that settled before its deadline ends the request with its own outcome: reaching the
+      // deadline is not a failure once the refinement already finished.
+      if (run && terminal(run)) {
+        item.status = run.phase === 'completed_rejected' ? 'completed_rejected' : 'completed'
+        item.completedAt = run.completedAt ?? timestamp()
+        delete item.lastError
+        return null
+      }
+      item.status = 'timed_out'; item.timedOutAt = timestamp(); item.lastError = 'Dream run did not finish before its deadline'
+      if (run && live(run)) { run.timedOutAt = item.timedOutAt; run.phase = 'blocked'; run.lastError = item.lastError }
+      return item.id
+    }))).filter(requestId => requestId !== null)
+    for (const requestId of expired) await abandon(requestId)
+    return { timedOut: expired }
+  }
+  return { status, config, request, authorize, claim, evidence, maintain,
+    plan: body => serialized(body.requestId ?? body.sessionId, () => plan(body)), execute: body => serialized(body.requestId ?? body.sessionId, () => execute(body)),
     // An empty body keeps this a POST: the Laputa internal channel only serves POST,
     // and a body-less callComponent would arrive as GET and be refused as unknown.
     baseline: async body => { await authorize(body); return { persona: await owner('laputa', '/baseline', {}), skills: await owner('harness', '/status', {}) } },
@@ -367,18 +496,27 @@ export function createDreamService({ home, ctx, env = process.env, now = () => D
   }
 }
 
-// Persistence identity survives plugin reload but changes on actual runtime restart.
+// Persistence identity survives plugin reload but changes on an actual runtime restart.
 const started = globalThis[Symbol.for('diva.autodream.started')] ??= new Set()
-export function startDreamOnce(ctx, dream) {
+/**
+ * Run the eligibility check on a schedule. DSH's Cordis fork emits no `ready` event, so the
+ * launcher's `appReady` is the only sound starting point; the interval is effect-owned, so a plugin
+ * reload takes it down with the fiber.
+ * @param {object} ctx - the plugin context.
+ * @param {object} dream - the Dream service whose `maintain` and `startup` this drives.
+ * @returns {Function} the readiness hook, so a test can drive it without a real launcher.
+ */
+export function startDreamSchedule(ctx, dream) {
+  const warn = (what, error) => ctx.logger?.warn?.(`AutoDream ${what}: ${error.message}`)
+  const check = () => { void dream.startup().catch(error => warn('check', error)) }
+  const tick = () => { void dream.maintain().then(check).catch(error => warn('maintenance', error)) }
   const launch = () => {
     const identity = ctx.get('sessionPersistence')?.identity
     if (!identity || started.has(identity)) return
     started.add(identity)
-    void dream.startup().catch(error => { ctx.logger?.warn?.(`AutoDream startup check: ${error.message}`) })
+    ctx.effect?.(() => { const timer = setInterval(tick, DREAM_CHECK_INTERVAL_MS); timer.unref?.(); return () => clearInterval(timer) }, 'autodream: periodic eligibility check')
+    tick()
   }
-  // DSH's Cordis fork does not emit a `ready` event. The launcher commits
-  // appReady only after every profile row has finished mounting (including
-  // Superagent's awaited runtime.ready). Its subscription also handles HMR.
   const ready = ctx.get('appReady')
   if (ready?.onReady) {
     const cancel = ready.onReady(launch)

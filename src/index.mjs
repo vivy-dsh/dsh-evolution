@@ -4,11 +4,12 @@ import { registerEvolutionHttp } from './http.mjs'
 import { registerEvolutionInternal } from './internal.mjs'
 import { createLazyEvolutionStore } from './records.mjs'
 import { callComponent } from '../../_shared/ipc.mjs'
-import { createDreamService, startDreamOnce } from './dream.mjs'
-import { registerDreamTool } from './dream-tool.mjs'
+import { createDreamService, startDreamSchedule } from './dream.mjs'
+import { createDreamLauncher } from './dream-session.mjs'
 
 export const name = 'dsh-evolution'
-export const inject = ['webServer', 'connection', 'configEditor', 'workspaceRegistry', 'sessionPersistence', 'appReady', 'tools']
+export const inject = ['webServer', 'connection', 'configEditor', 'workspaceRegistry', 'sessionPersistence', 'appReady',
+  'agents', 'agentPresets', 'permissionPresets', 'sessionTitle', 'agentDefaultModel']
 
 /**
  * Mount the evolution management API.
@@ -27,19 +28,27 @@ export function apply(ctx) {
     status: body => callComponent({ home: dshHome, name: 'mempalace', path: '/knowledge/status', body }),
     rollback: body => callComponent({ home: dshHome, name: 'mempalace', path: '/knowledge/rollback', body }),
   }
-  const dream = createDreamService({ home: dshHome, ctx })
-  startDreamOnce(ctx, dream)
-  // The Dream executor's only tool: it reads frozen material and submits a plan, nothing else.
-  registerDreamTool(ctx, { dream })
+  // The launcher needs the Dream service (its Session gets the domain tool) and the service needs the
+  // launcher (a request creates a Session), so each defers through the other by one call.
+  let launcher
+  const dream = createDreamService({
+    home: dshHome,
+    ctx,
+    launch: request => launcher.launch(request),
+    abandon: requestId => launcher.abandon(requestId),
+  })
+  launcher = createDreamLauncher({ ctx, dream })
+  startDreamSchedule(ctx, dream)
   const disposeHttp = registerEvolutionHttp(ctx, { dshHome, store, publishOwner, dream })
   // Cross-domain candidates arrive over the same loopback component channel the
   // console already publishes to; nothing here opens the database either.
   const disposeInternal = registerEvolutionInternal(ctx, dshHome, store, dream)
-  ctx.effect(() => () => {
+  ctx.effect(() => async () => {
     disposeInternal()
     disposeHttp()
+    await launcher.dispose()
     return store.close()
-  }, 'dsh-evolution: dispose component IPC, HTTP API and record store')
+  }, 'dsh-evolution: dispose component IPC, HTTP API, Dream Sessions and record store')
 }
 
 export default { name, inject, apply }

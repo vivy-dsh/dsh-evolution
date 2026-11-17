@@ -1,8 +1,9 @@
 /**
  * The Dream executor's only tool. A Dream refinement synthesizes frozen evidence into reviewable
- * candidates instead of working in a repository, so it gets this tool and skills, no shell and no
- * file tools (see `patches/superagent-dream.patch`). Every call is bound to the worker Session's own
- * ticket: the request is resolved from the Ticket's mandate, never from an argument a model can forge.
+ * candidates instead of working in a repository, so the Session is given this tool and skills, no
+ * shell and no file tools (`dream-session.mjs` restricts the surface and registers this tool in the
+ * Session scope). Every call is bound to the Session that owns the request: the frozen request is
+ * resolved from the calling Session id, never from an argument a model can forge.
  */
 
 const COMMANDS = ['claim', 'evidence', 'baseline', 'plan', 'execute', 'status']
@@ -15,9 +16,13 @@ const DESCRIPTION = `Read this Dream refinement's frozen source material and sub
 - claim: freeze the request; returns the snapshot size, not the material.
 - evidence: with no session, lists the sessions and their ref counts; with session/offset/limit, returns that page
   of immutable refs; with ref, returns one event's full text. Read all of it before planning.
+  Every line reads "seq=<n> event:<64 hex> …". A ref id is exactly "event:" plus 64 hex, and the seq
+  number is not part of it: never cite "event:<n>:<hex>" and never retype a digest from memory.
 - baseline: the current persona revision and skill entries that a plan may change.
 - plan: submits the plan object. Fact cards must cite refs from one session, coverage must be cited by a fact card,
-  and a persona or skill candidate must cite covered refs. The plan is immutable once accepted.
+  and a persona or skill candidate must carry its own refs drawn from coverage. The plan is immutable once accepted.
+  A plan with no candidates is a valid analyzed no-op and settles the run immediately; a plan with candidates
+  must be followed by execute, or the run keeps holding the only refinement slot until its deadline.
 - execute: stages the planned candidates for a human to approve or reject in the panel. It never publishes.
 - status: this run's phase and per-candidate state.
 Report honestly when the material cannot support a candidate; an empty refinement is valid.`
@@ -35,17 +40,16 @@ function textOf(event, limit) {
   return single.length > limit ? `${single.slice(0, limit)}…` : single
 }
 
-/** One immutable ref as the model sees it: identity, time, kind and the start of its text. */
+/** One immutable ref as the model sees it: its sequence, id, time, kind and the start of its text. */
 function lineOf(fact) {
   const at = Number.isFinite(fact.event?.time) ? new Date(fact.event.time).toISOString() : 'unknown'
-  return `[${fact.ref.seq}] ${fact.ref.id} t=${at} ${fact.event?.type ?? 'event'} :: ${textOf(fact.event, SNIPPET)}`
+  return `seq=${fact.ref.seq} ${fact.ref.id} t=${at} ${fact.event?.type ?? 'event'} :: ${textOf(fact.event, SNIPPET)}`
 }
 
-/** The worker Session's ticket, which is the only ticket this tool may act for. */
-function ticketOf(execution) {
+/** The Session id this call runs in, which is the only Session `dream_refine` may act for. */
+function sessionOf(execution) {
   const id = execution?.agent?.id ?? execution?.sessionId
-  const match = typeof id === 'string' ? /^worker-([A-Za-z0-9_-]+)$/.exec(id) : null
-  return match?.[1]
+  return typeof id === 'string' && id !== '' ? id : undefined
 }
 
 /** Bounded views of the journal's run record, so a tool result never echoes the plan or the material back in full. */
@@ -55,35 +59,35 @@ function runView(run, sessions) {
     phase: run?.phase ?? 'unknown',
     plan: run?.plan ? { factCards: run.plan.factCards.length, coverage: run.plan.coverage.length, candidates: run.plan.candidates.length } : null,
     candidates: (run?.candidates ?? []).map(candidate => ({ kind: candidate.kind, status: candidate.status, ...(candidate.error ? { error: candidate.error } : {}) })),
+    ...(run?.planRepairs ? { repairedRefs: run.planRepairs } : {}),
     ...(sessions ? { sessions } : {}),
   }
 }
 
 /**
- * Registers `dream_refine` on the plugin's context.
- * @param {import('@deepseek-ai/cordis').Context} ctx
- * @param {{ dream: object }} options - the Dream service this console owns
+ * The `dream_refine` definition, registered in one Dream Session's own scope.
+ * @param {object} dream - the Dream service this console owns.
+ * @returns {object} the tool definition `tools.register()` accepts.
  */
-export function registerDreamTool(ctx, { dream }) {
+export function dreamToolDefinition(dream) {
   /** Frozen material per request, kept in memory: re-reading 4 MB on every page would be the whole cost of a run. */
   const material = new Map()
-  /** ticket → request bound by `claim`; one Ticket may own several Dream Inputs. */
+  /** sessionId → request bound by `claim`, so a later call never has to trust an argument. */
   const bound = new Map()
   const remember = (requestId, value) => {
     material.set(requestId, value)
     while (material.size > 1) material.delete(material.keys().next().value)
     return value
   }
-  const readMaterial = async (requestId, ticket) => material.get(requestId)
-    ?? remember(requestId, await dream.evidence({ ticketId: ticket, ...(requestId ? { requestId } : {}) }))
-  const dispose = ctx.tools.register({
+  const readMaterial = async base => material.get(base.requestId) ?? remember(base.requestId, await dream.evidence(base))
+  return {
     name: 'dream_refine',
     description: DESCRIPTION,
     parameters: {
       type: 'object',
       properties: {
         command: { type: 'string', enum: COMMANDS, description: 'The step to take; one of the commands the description lists.' },
-        request: { type: 'string', description: 'Optional Dream request id, only to disambiguate; the Ticket must own it.' },
+        request: { type: 'string', description: 'Optional Dream request id, only to disambiguate; the Session must own it.' },
         session: { type: 'string', description: 'For evidence: the source session to page through.' },
         offset: { type: 'integer', minimum: 0, description: 'For evidence: the ref index to start at.' },
         limit: { type: 'integer', minimum: 1, maximum: MAX_REFS, description: `For evidence: refs per page, ${DEFAULT_REFS} by default.` },
@@ -98,18 +102,17 @@ export function registerDreamTool(ctx, { dream }) {
       render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
     },
     async execute(args, execution) {
-      const ticketId = ticketOf(execution)
-      if (!ticketId) throw new Error('dream_refine only serves a Dream refinement worker Session')
-      // One Ticket may own several Dream Inputs; binding the request on claim keeps every later call on that one.
-      const requestId = args.request ?? bound.get(ticketId)
-      const base = { ticketId, ...(requestId ? { requestId } : {}) }
+      const sessionId = sessionOf(execution)
+      if (!sessionId) throw new Error('dream_refine only serves a Dream refinement Session')
+      const requestId = args.request ?? bound.get(sessionId)
+      const base = { sessionId, ...(requestId ? { requestId } : {}) }
       const fail = message => { throw new Error(message) }
       if (args.command !== 'claim' && !requestId) fail('Call claim first: this run has no bound Dream request yet')
       switch (args.command) {
         case 'claim': {
           const claimed = await dream.claim(base)
           const snapshot = claimed.request?.snapshot
-          if (claimed.request?.id) bound.set(ticketId, claimed.request.id)
+          if (claimed.request?.id) bound.set(sessionId, claimed.request.id)
           const sessions = (snapshot?.sessions ?? []).map(source => ({ sessionId: source.sessionId, upperBound: source.upperBound }))
           return {
             request: claimed.request?.id, mode: claimed.request?.mode, snapshotDigest: claimed.request?.snapshotDigest,
@@ -118,7 +121,7 @@ export function registerDreamTool(ctx, { dream }) {
           }
         }
         case 'evidence': {
-          const snapshot = await readMaterial(base.requestId, ticketId)
+          const snapshot = await readMaterial(base)
           const sessions = snapshot.sessions ?? []
           if (args.ref) {
             const fact = sessions.flatMap(source => source.facts ?? []).find(item => item.ref?.id === args.ref)
@@ -135,7 +138,7 @@ export function registerDreamTool(ctx, { dream }) {
             session: source.sessionId, total: facts.length, offset, limit,
             refs: page.map(lineOf),
             next: offset + page.length < facts.length ? { session: source.sessionId, offset: offset + page.length } : null,
-            ...(offset === 0 ? { firstRef: facts[0]?.ref.id ?? null } : {}),
+            ...(offset === 0 ? { firstRef: facts[0]?.ref.id ?? null, note: 'A ref id is exactly "event:" plus 64 hex; seq is the event position, not part of the id.' } : {}),
           }
         }
         case 'baseline': {
@@ -155,7 +158,11 @@ export function registerDreamTool(ctx, { dream }) {
         case 'plan': {
           if (!args.plan || typeof args.plan !== 'object') fail('plan needs the plan object')
           const planned = await dream.plan({ ...base, plan: args.plan })
-          return runView(planned)
+          const view = runView(planned), candidates = view.plan?.candidates ?? 0
+          // A zero-candidate plan is already settled; anything else still needs execute to reach the panel.
+          return { ...view, next: candidates
+            ? `Call execute to hand ${candidates} staged candidate(s) to the human panel; until you do this run keeps holding the refinement slot and is recorded as blocked at its deadline.`
+            : 'No candidates: the run is settled here, nothing to stage and no execute needed.' }
         }
         case 'execute': {
           const executed = await dream.execute(base)
@@ -163,14 +170,13 @@ export function registerDreamTool(ctx, { dream }) {
         }
         case 'status': {
           const current = await dream.status()
-          const requestId = base.requestId ?? null
-          const run = (current?.runs ?? []).find(item => item.ticketId === ticketId && (!requestId || item.requestId === requestId)) ?? null
+          const owned = base.requestId ?? (current?.requests ?? []).find(item => item.agentSessionId === sessionId)?.id
+          const run = (current?.runs ?? []).find(item => item.requestId === owned) ?? null
           return runView(run)
         }
         default:
           return fail(`Unknown command: ${String(args.command)}`)
       }
     },
-  })
-  ctx.effect(() => () => dispose?.(), 'dsh-evolution: dispose the dream_refine tool')
+  }
 }

@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
-import { DreamJournal, createDreamService, dreamGate, primaryEvidence, scanDreamEvidence, startDreamOnce, DREAM_DEFAULTS } from '../src/dream.mjs'
+import { DreamJournal, createDreamService, dreamGate, primaryEvidence, scanDreamEvidence, startDreamSchedule, DREAM_DEFAULTS, DREAM_RUN_TIMEOUT_MS } from '../src/dream.mjs'
 
 const subjectId = 'subject_12345678-1234-4234-8234-123456789012'
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -19,24 +19,26 @@ function events(id) {
     { seq: 6, type: 'user/message', data: { id: 'active', source: { kind: 'user' } } },
   ]
 }
-function fixture(t, { owner, count = 5 } = {}) {
-  let home, submitted = [], active = true, subject = subjectId
-  const logs = Object.fromEntries(Array.from({ length: count }, (_, i) => [`session-${i}`, events(String(i))]))
+function fixture(t, { owner, count = 5, workspace = '/registered' } = {}) {
+  let subject = subjectId
+  const launched = [], abandoned = [], logs = Object.fromEntries(Array.from({ length: count }, (_, i) => [`session-${i}`, events(String(i))]))
   const persistence = { identity: Symbol(), flush: async () => {}, open: async id => ({ inheritedEventCount: 0, read: async (offset = 0, length) => ({ events: logs[id].slice(offset, length === undefined ? undefined : offset + length) }), close: async () => {} }) }
-  const ctx = { webServer: { port: 9999 }, get: name => name === 'sessionPersistence' ? persistence : name === 'workspaceRegistry' ? { list: () => [{ path: '/registered', sessionIds: Object.keys(logs) }] } : undefined }
-  const fetchImpl = async (url, options) => ({ ok: true, json: async () => {
-    if (url.endsWith('/subject')) return { subjectId: subject }
-    if (url.endsWith('/inputs')) { submitted.push(JSON.parse(options.body)); return { triggerId: `trigger-${submitted.length}`, outcome: 'stored' } }
-    return { state: active ? 'open' : 'ended', mandate: { scope: 'Refine source evidence', policyVersion: 'p1', basis: { scope: { subjectId } } }, assignments: [{ state: 'running' }], inputs: submitted.map((_, i) => ({ triggerId: `trigger-${i + 1}` })) }
-  } })
+  const ctx = { webServer: { port: 9999 }, get: name => name === 'sessionPersistence' ? persistence : name === 'workspaceRegistry' ? { list: () => [{ path: workspace, sessionIds: Object.keys(logs) }] } : undefined }
+  const fetchImpl = async () => ({ ok: true, json: async () => ({ subjectId: subject }) })
   return mkdtemp(join(tmpdir(), 'dream-test-')).then(path => {
-    home = path; t.after(() => rm(home, { recursive: true, force: true }))
-    const service = createDreamService({ home, ctx, env: { DSH_SUBJECT_ID: subjectId }, fetchImpl, owner: owner ?? (async () => ({})) })
-    return { home, service, logs, submitted, ctx, setActive: value => { active = value }, setSubject: value => { subject = value } }
+    const home = path; t.after(() => rm(home, { recursive: true, force: true }))
+    const service = createDreamService({ home, ctx, env: { DSH_SUBJECT_ID: subjectId }, fetchImpl,
+      owner: owner ?? (async () => ({})),
+      launch: async request => { launched.push(request); return { sessionId: `dream-run-${launched.length}` } },
+      abandon: async requestId => { abandoned.push(requestId) },
+    })
+    return { home, service, logs, launched, abandoned, ctx, setSubject: value => { subject = value } }
   })
 }
+/** Run one request up to a submitted plan, with every later call bound to its own Session. */
 async function planned(f, candidates = []) {
-  const request = await f.service.request({ mode: 'automatic' }), body = { requestId: request.id, ticketId: 'ticket-1' }
+  const request = await f.service.request({ mode: 'automatic' })
+  const body = { requestId: request.id, sessionId: request.agentSessionId }
   await f.service.claim(body)
   const evidence = await f.service.evidence(body)
   const factCards = evidence.sessions.map(session => ({ sessionId: session.sessionId, insight: 'Verified source result', refs: session.facts.map(fact => fact.ref.id) }))
@@ -51,18 +53,23 @@ test('primary source gate excludes open turns, synthetic messages, inherited/for
   log.splice(2, 0, { seq: 1.5, type: 'user/message', data: { source: { kind: 'dsh-superagent' } } })
   assert.equal(primaryEvidence({ sessionId: 's', events: log }).length, 2)
   assert.equal(primaryEvidence({ sessionId: 'worker-x', events: log }).length, 0)
+  assert.equal(primaryEvidence({ sessionId: 'dream-abc', events: log }).length, 0)
   assert.equal(primaryEvidence({ sessionId: 's', events: log, inheritedEventCount: 4 }).length, 0)
   log.find(event => event.type === 'tool/call').data.name = 'subagent'
   assert.equal(primaryEvidence({ sessionId: 's', events: log }).length, 1)
 })
 
-test('both thresholds and completed cooldown are required, attempts never count as completion', () => {
-  const state = { config: DREAM_DEFAULTS, consumed: [], lastAttemptAt: new Date().toISOString() }
+test('both thresholds hold, and the cooldown anchors on the completion or the last attempt', () => {
+  const state = { config: DREAM_DEFAULTS, consumed: [] }
   const refs = Array.from({ length: 10 }, (_, i) => ({ id: i, sessionId: `s${i % 5}` }))
   assert.equal(dreamGate(state, { refs }).eligible, true)
   assert.equal(dreamGate(state, { refs: refs.slice(0, 9) }).reason, 'insufficient_evidence')
+  // A failed attempt starts the cooldown too: otherwise the next tick retries a run that already died.
+  state.lastAttemptAt = new Date().toISOString()
+  assert.equal(dreamGate(state, { refs }).reason, 'cooldown')
   state.lastCompletedAt = new Date().toISOString()
   assert.equal(dreamGate(state, { refs }).reason, 'cooldown')
+  assert.equal(dreamGate(state, { refs }, Date.now() + 25 * 3600000).eligible, true)
 })
 
 test('config refuses fractional material thresholds and preserves committed settings after refusal', async t => {
@@ -81,32 +88,81 @@ test('scan uses only registered source storage and deduplicates primary event id
   assert.equal(result.refs.some(ref => ref.sessionId.startsWith('worker-')), false)
 })
 
-test('startup submits a nonhuman ordinary Input with normal shell CLI and no direct acceptance', async t => {
+test('startup launches one refinement Session bound to the request and starts the cooldown', async t => {
   const f = await fixture(t)
   const request = await f.service.startup()
-  assert.equal(request.status, 'submitted')
-  assert.equal(f.submitted[0].human, false)
-  assert.equal(f.submitted[0].layer, 'evolution')
-  assert.match(f.submitted[0].payload.text, /dream_refine tool/)
+  assert.equal(request.status, 'running')
+  assert.equal(f.launched.length, 1)
+  assert.equal(f.launched[0].workspacePath, '/registered')
+  assert.match(f.launched[0].title, /^自动精炼 \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/)
+  assert.match(f.launched[0].prompt, /dream_refine tool/)
+  // The journal is the only binding: the caller never supplies the Session it was given.
+  assert.equal(request.agentSessionId, 'dream-run-1')
   await f.service.startup()
-  assert.equal(f.submitted.length, 1)
+  assert.equal(f.launched.length, 1)
   assert.equal((await f.service.status()).lastCompletedAt, undefined)
 })
 
-test('manual current-session requests bypass counts, never source ownership or actual Ticket authorization', async t => {
+test('manual requests bypass counts but never the Session binding or the subject identity', async t => {
   const f = await fixture(t, { count: 1 })
   assert.equal((await f.service.startup()).reason, 'insufficient_sessions')
   await assert.rejects(f.service.request({ mode: 'manual' }), /current sessionId/)
   const request = await f.service.request({ sessionId: 'session-0' })
   assert.equal(request.snapshot.sessions.length, 1)
-  f.setActive(false)
-  await assert.rejects(f.service.claim({ requestId: request.id, ticketId: 'ticket-1' }), /live Ticket/)
-  f.setActive(true); f.setSubject('another-subject')
-  await assert.rejects(f.service.claim({ requestId: request.id, ticketId: 'ticket-1' }), /subject mismatch/)
+  assert.equal(request.agentSessionId, 'dream-run-1')
+  await assert.rejects(f.service.claim({ requestId: request.id }), /requires a Session/)
+  await assert.rejects(f.service.claim({ requestId: request.id, sessionId: 'dream-other' }), /No Dream request owns this call/)
+  await assert.rejects(f.service.claim({ requestId: request.id, sessionId: request.agentSessionId, subjectId: 'subject_00000000-0000-4000-8000-000000000000' }), /subject mismatch/)
+  assert.equal((await f.service.claim({ requestId: request.id, sessionId: request.agentSessionId })).run.phase, 'planning')
+})
+
+test('a second run cannot start while one is still expecting work', async t => {
+  const f = await fixture(t)
+  await f.service.startup()
+  // Fresh evidence would pass the gate once the cooldown is over; the live run is what still holds it.
+  f.logs['session-extra'] = events('extra')
+  const second = await f.service.request({ mode: 'manual', crossSession: true })
+  assert.equal(second.reason, 'in_progress')
+  assert.equal(f.launched.length, 1)
+})
+
+test('a run that outlives its deadline is settled and its Session released', async t => {
+  const f = await fixture(t)
+  const request = await f.service.startup()
+  await f.service.claim({ requestId: request.id, sessionId: request.agentSessionId })
+  const state = await f.service.status()
+  const deadline = Date.parse(state.runs[0].deadlineAt)
+  assert.equal(deadline - Date.now() > DREAM_RUN_TIMEOUT_MS - 60000, true)
+  // Pretend the clock moved past the deadline without waiting two hours.
+  const later = createDreamService({ home: f.home, ctx: f.ctx, env: { DSH_SUBJECT_ID: subjectId }, now: () => deadline + 25 * 3600000,
+    fetchImpl: async () => ({ ok: true, json: async () => ({ subjectId }) }),
+    launch: async () => ({ sessionId: 'dream-run-2' }), abandon: async id => { f.abandoned.push(id) } })
+  const { timedOut } = await later.maintain()
+  assert.equal(timedOut.length, 1)
+  assert.deepEqual(f.abandoned, [request.id])
+  const settled = (await later.status()).runs[0]
+  assert.equal(settled.phase, 'blocked')
+  assert.match(settled.lastError, /deadline/)
+  // Settling is idempotent, and a timed-out run no longer holds the gate.
+  assert.equal((await later.maintain()).timedOut.length, 0)
+  assert.equal((await later.request({ mode: 'manual', crossSession: true })).agentSessionId, 'dream-run-2')
+})
+
+test('a launch failure is journaled on the request instead of being retried silently', async t => {
+  const f = await fixture(t), ctx = f.ctx
+  const failing = createDreamService({ home: f.home, ctx, env: { DSH_SUBJECT_ID: subjectId },
+    fetchImpl: async () => ({ ok: true, json: async () => ({ subjectId }) }),
+    launch: async () => { throw new Error('preset missing') },
+  })
+  await assert.rejects(failing.request({ mode: 'automatic' }), /preset missing/)
+  const [request] = (await failing.status()).requests
+  assert.equal(request.status, 'failed')
+  assert.match(request.lastError, /preset missing/)
+  assert.equal(request.agentSessionId, null)
 })
 
 test('frozen evidence reads reject source mutation; newly appended events are deferred', async t => {
-  const f = await fixture(t), request = await f.service.startup(), body = { requestId: request.id, ticketId: 'ticket-1' }
+  const f = await fixture(t), request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
   await f.service.claim(body)
   f.logs['session-0'].push({ seq: 7, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
   assert.equal((await f.service.evidence(body)).sessions[0].facts.length, 2)
@@ -124,8 +180,9 @@ test('analyzed no-op completion consumes covered facts and prevents terminal pla
 })
 
 test('owner staging holds candidate bodies; completion leaves the candidate for human review and never publishes', async t => {
-  let staged = 0, calls = []
-  const f = await fixture(t, { owner: async (name, path, body) => {
+  let staged = 0
+  const calls = []
+  const f = await fixture(t, { owner: async (name, path) => {
     calls.push(path)
     if (path === '/candidates') { staged++; return { candidateId: 'c1', bundleDigest: 'bundle', baselineDigest: null, entry: { content: 'SECRET-OWNER-BODY' } } }
     return {}
@@ -154,9 +211,9 @@ test('staging binds the request id through the owner and sends the baseline as a
     return []
   } })
   const { request } = await planned(f, [{ kind: 'skill', skillId: 'test-skill', expectedDigest: null, entry: { content: 'instructions' } }])
-  // A Ticket may own several Dream Inputs; the owner must authorize this one, not the first.
+  // The owner re-authorizes with the same request id, so it cannot stage into a different run.
   assert.equal(calls.find(call => call.path === '/candidates').body.requestId, request.id)
-  const baseline = await f.service.baseline({ ticketId: 'ticket-1', requestId: request.id })
+  const baseline = await f.service.baseline({ requestId: request.id, sessionId: request.agentSessionId })
   assert.deepEqual(baseline.persona, { revision: 2, digest: 'persona-digest' })
   // An empty object body keeps the Laputa call a POST; no body would be sent as GET.
   assert.deepEqual(calls.find(call => call.name === 'laputa' && call.path === '/baseline').body, {})
@@ -200,7 +257,7 @@ test('exact skill entry digest and staged owner candidate bind authorization; jo
 
 test('persona and skill candidates both settle into review without any owner publication call', async t => {
   const f = await fixture(t, { owner: async (name, path) => path.includes('candidates') ? { candidateId: `${name}-candidate`, bundleDigest: 'bundle', baselineDigest: null } : [] })
-  const request = await f.service.startup(), body = { requestId: request.id, ticketId: 'ticket-1' }
+  const request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
   await f.service.claim(body); const evidence = await f.service.evidence(body)
   const refs = evidence.sessions.flatMap(s => s.facts.map(fact => fact.ref.id))
   await f.service.plan({ ...body, plan: { factCards: evidence.sessions.map(s => ({ sessionId: s.sessionId, refs: s.facts.map(f => f.ref.id) })), coverage: refs, candidates: [
@@ -218,6 +275,74 @@ test('persona and skill candidates both settle into review without any owner pub
   assert.ok(status.lastCompletedAt)
 })
 
+test('a plan that cites an unknown ref names the card, the ref and the id shape', async t => {
+  const f = await fixture(t), request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
+  await f.service.claim(body)
+  const evidence = await f.service.evidence(body), card = evidence.sessions[0]
+  await assert.rejects(f.service.plan({ ...body, plan: { factCards: [{ sessionId: card.sessionId, refs: ['event:deadbeef'] }], coverage: ['event:deadbeef'], candidates: [] } }),
+    /Fact card #0 cites "event:deadbeef": not a frozen ref id.*64 hex/)
+})
+
+test('a card that cites another session ref is refused with both sessions named', async t => {
+  const f = await fixture(t), request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
+  await f.service.claim(body)
+  const [first, second] = (await f.service.evidence(body)).sessions
+  const foreign = second.facts[0].ref.id
+  await assert.rejects(f.service.plan({ ...body, plan: { factCards: [{ sessionId: first.sessionId, refs: [foreign] }], coverage: [foreign], candidates: [] } }),
+    new RegExp(`belongs to ${second.sessionId}, not ${first.sessionId}`))
+})
+
+test('a candidate without refs is refused by index and told what to cite', async t => {
+  const f = await fixture(t), request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
+  await f.service.claim(body)
+  const evidence = await f.service.evidence(body)
+  const factCards = evidence.sessions.map(source => ({ sessionId: source.sessionId, refs: source.facts.map(fact => fact.ref.id) }))
+  const coverage = factCards.flatMap(card => card.refs)
+  await assert.rejects(f.service.plan({ ...body, plan: { factCards, coverage, candidates: [{ kind: 'skill', skillId: 'test-skill', expectedDigest: null, entry: { content: 'instructions' } }] } }),
+    /Candidate #0 \(skill:test-skill\) has no refs array.*covered ids/)
+})
+
+test('a ref written as event:<seq>:<digest> is repaired to the frozen id and counted', async t => {
+  const f = await fixture(t), request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
+  await f.service.claim(body)
+  const evidence = await f.service.evidence(body)
+  const target = evidence.sessions[0].facts[0].ref, malformed = `event:${target.seq}:${target.digest}`
+  const factCards = evidence.sessions.map(source => ({ sessionId: source.sessionId, refs: source.facts.map(fact => fact.ref.id === target.id ? malformed : fact.ref.id) }))
+  const coverage = factCards.flatMap(card => card.refs).map(id => id === malformed ? target.id : id)
+  const run = await f.service.plan({ ...body, plan: { factCards, coverage, candidates: [] } })
+  // The sequence number is a listing artifact: the digest alone is the identity.
+  assert.equal(run.planRepairs, 1)
+  assert.deepEqual(run.plan.factCards.flatMap(card => card.refs).filter(id => id === malformed), [])
+  assert.equal(run.plan.coverage.includes(target.id), true)
+})
+
+test('an empty plan settles the run without execute and frees the gate', async t => {
+  const f = await fixture(t), { body } = await planned(f)
+  const settled = (await f.service.status()).runs[0]
+  assert.equal(settled.phase, 'completed')
+  assert.ok(settled.completedAt)
+  assert.equal((await f.service.status()).consumed.length, 10)
+  // execute stays idempotent for a settled run instead of staging anything.
+  assert.equal((await f.service.execute(body)).phase, 'completed')
+  await assert.rejects(f.service.plan({ ...body, plan: { factCards: [{ sessionId: 'session-0', refs: ['event:x'] }], coverage: ['event:x'], candidates: [] } }), /immutable/)
+  assert.equal((await f.service.startup()).reason, 'cooldown')
+})
+
+test('a request whose run already finished is recorded as completed, not timed out', async t => {
+  const f = await fixture(t, { owner: async (name, path) => path === '/candidates' ? { candidateId: 'c1', skillId: 'test-skill', bundleDigest: 'bundle', baselineDigest: null } : {} })
+  const { body } = await planned(f, [{ kind: 'skill', skillId: 'test-skill', expectedDigest: null, entry: { content: 'instructions' } }])
+  await f.service.execute(body)
+  const deadline = Date.parse((await f.service.status()).requests[0].deadlineAt)
+  const later = createDreamService({ home: f.home, ctx: f.ctx, env: { DSH_SUBJECT_ID: subjectId }, now: () => deadline + 3600000,
+    fetchImpl: async () => ({ ok: true, json: async () => ({ subjectId }) }), owner: async () => [],
+    launch: async () => ({ sessionId: 'dream-run-2' }), abandon: async id => { f.abandoned.push(id) } })
+  assert.deepEqual((await later.maintain()).timedOut, [])
+  const settled = await later.status()
+  assert.equal(settled.requests[0].status, 'completed')
+  assert.equal(settled.requests[0].lastError, undefined)
+  assert.deepEqual(f.abandoned, [])
+})
+
 test('manifest serializes concurrent writes and survives reopening', async t => {
   const home = await mkdtemp(join(tmpdir(), 'dream-journal-')); t.after(() => rm(home, { recursive: true, force: true }))
   const a = new DreamJournal(home, subjectId), b = new DreamJournal(home, subjectId)
@@ -225,13 +350,21 @@ test('manifest serializes concurrent writes and survives reopening', async t => 
   assert.equal((await new DreamJournal(home, subjectId).read()).count, 8)
 })
 
-test('ready startup hook checks once per real persistence identity across plugin reload', async () => {
-  let callback, launches = 0, committed = false
-  const persistence = { identity: Symbol() }, appReady = { onReady: fn => { callback = fn; if (committed) fn(); return () => {} } }
-  const ctx = { get: name => name === 'appReady' ? appReady : name === 'sessionPersistence' ? persistence : undefined }
-  startDreamOnce(ctx, { startup: async () => { launches++ } })
+test('the schedule settles stale runs and checks eligibility once per real persistence identity', async t => {
+  let callback, launches = 0, settled = 0, cleanup
+  const persistence = { identity: Symbol() }, appReady = { onReady: fn => { callback = fn; return () => {} } }
+  const ctx = { get: name => name === 'appReady' ? appReady : name === 'sessionPersistence' ? persistence : undefined,
+    effect: dispose => { cleanup = dispose() } }
+  const dream = { startup: async () => { launches++ }, maintain: async () => { settled++ } }
+  startDreamSchedule(ctx, dream)
   assert.equal(launches, 0)
-  committed = true; callback()
-  startDreamOnce(ctx, { startup: async () => { launches++ } }); callback()
-  await Promise.resolve(); assert.equal(launches, 1)
+  callback()
+  await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
+  assert.equal(launches, 1)
+  assert.equal(settled, 1)
+  // A plugin reload on the same runtime must not arm a second timer.
+  startDreamSchedule(ctx, dream); callback()
+  await Promise.resolve(); await Promise.resolve()
+  assert.equal(launches, 1)
+  cleanup?.()
 })

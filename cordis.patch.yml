@@ -1,3 +1,36 @@
+# dsh-evolution bundle layer: the console itself, and the agent preset an AutoDream refinement Session runs under.
 - insert:
     - id: dsh-evolution
       name: dsh-evolution
+    # An AutoDream refinement Session: it reads the frozen source material through `dream_refine` and submits a plan, and it
+    # never touches the workspace, so it has no shell and no file tools — only skills, and the context pruning a long paged
+    # read needs. `dream-session.mjs` mounts this preset, keeps the global `skill` tool and registers `dream_refine` in the
+    # Session scope; this preset decides what exists before that. A preset row has no setting that hides it from the preset
+    # picker, so the name and the description say whom it is for.
+    - id: dsh-autodream-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dsh-autodream
+        name: 自动精炼
+        description: AutoDream 的精炼会话专用，不供手动选择。只含技能与上下文裁剪，工具面由 Evolution 建会话时收窄到 skill + dream_refine。
+        order: 92
+        plugins:
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024

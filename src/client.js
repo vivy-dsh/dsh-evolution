@@ -412,7 +412,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'evo-meta' },
             Object.entries(snapshot.files ?? {}).filter(([, info]) => info).map(([key, info]) => h(Badge, { key }, `${fileLabel(key)} ${fmtBytes(info.bytes)}`)),
             snapshot.lastActivity ? h(Badge, null, `最近 ${fmtTime(snapshot.lastActivity)}`) : null),
-          h('p', { className: 'evo-hint' }, '精炼通过 AutoDream 或手动请求进入普通工单；技能验证通过后启用，人格提案由用户批准。历史版本恢复也需要生成候选并重新验证。')) : null,
+          h('p', { className: 'evo-hint' }, '精炼由 AutoDream 或手动请求直接创建独立会话；技能验证通过后启用，人格提案由用户批准。历史版本恢复也需要生成候选并重新验证。')) : null,
         snapshot ? h('div', { className: 'evo-grid' },
           h(Card, { title: '最近精炼' }, h(HistoryList, { items: snapshot.recentHistory })),
           h(Card, { title: '最近复审' }, h(ReviewsList, { items: snapshot.recentReviews }))) : null)
@@ -584,18 +584,18 @@ window.__ModuleLoader__.load({
       const total = data ? RECORD_GROUPS.reduce((count, [key]) => count + (data[key]?.length ?? 0), 0) : 0
       return h(React.Fragment, null,
         h(Failure, { error, onRetry: () => setReload(value => value + 1) }),
-        h(Card, { title: '按工单读取', actions: button('刷新', () => setReload(value => value + 1), { kind: 'quiet' }) },
+        h(Card, { title: '按工作项读取', actions: button('刷新', () => setReload(value => value + 1), { kind: 'quiet' }) },
           h('div', { className: 'evo-row' },
-            h(Field, { label: 'Ticket ID' },
+            h(Field, { label: '工作项 ID' },
               h('input', { value: ticketId, placeholder: 't1', onChange: event => setTicketId(event.target.value) })),
             h(Field, { label: '类型' },
               h('select', { value: kind, onChange: event => setKind(event.target.value) },
                 h('option', { value: '' }, '全部'),
                 RECORD_GROUPS.map(([, label, value]) => h('option', { key: value, value }, label)))),
             button('读取', () => setQuery(ticketId.trim()), { kind: 'primary' })),
-          h('p', { className: 'evo-hint' }, '记录按 Superagent 的 Ticket 归组，只读；提案与发布的版本历史来自 /proposal 与 /publication。当前没有运行时生产者写入记录库：技能审批记录在「审批」页的「已处置」，人格提案记录在「人格 → 提案」。')),
-        data ? h(Card, { title: `工单 ${data.ticketId}`, actions: button('清除', () => { setTicketId(''); setQuery('') }, { kind: 'quiet' }) },
-          total === 0 ? h(Empty, null, '该工单没有进化记录。') : null,
+          h('p', { className: 'evo-hint' }, '记录按外部工作项 ID（记录库的 ticket_id 列）归组，只读；提案与发布的版本历史来自 /proposal 与 /publication。精炼链路不再产生工单，所以这里通常为空：技能审批记录在「审批」页的「已处置」，人格提案记录在「人格 → 提案」。')),
+        data ? h(Card, { title: `工作项 ${data.ticketId}`, actions: button('清除', () => { setTicketId(''); setQuery('') }, { kind: 'quiet' }) },
+          total === 0 ? h(Empty, null, '该工作项没有进化记录。') : null,
           RECORD_GROUPS.filter(([key]) => data[key]?.length).map(([key, label, value]) =>
             h('div', { key },
               h('h3', { className: 'evo-card-subtitle' }, `${label}（${data[key].length}）`),
@@ -737,23 +737,23 @@ window.__ModuleLoader__.load({
     }
 
     const DREAM_LABELS = {
-      submitted: '请求已提交', accepted: 'Ticket 已接纳', rejected: '已拒绝', deferred: '已延后', paused: '已暂停',
-      queued: '等待执行', running: '精炼中', completed: '精炼完成', failed: '失败', blocked: '受阻',
+      launching: '正在创建精炼会话', reused: '复用已有请求', rejected: '已拒绝', deferred: '已延后', paused: '已暂停',
+      queued: '等待执行', running: '精炼中', completed: '精炼完成', failed: '启动失败', blocked: '受阻',
       disabled: '自动精炼已关闭', cooldown: '冷却期内', insufficient_sessions: '新增会话不足',
-      insufficient_evidence: '新增一手证据不足', insufficient_primary_events: '新增一手证据不足',
+      insufficient_evidence: '新增一手证据不足', insufficient_primary_events: '新增一手证据不足', in_progress: '上一轮尚未结束',
       eligible: '满足启动条件', read: '已读取', used: '已采用', no_durable_value: '无持久价值',
       waiting_retry: '等待重试', published: '已发布', pending: '等待处理',
-      filtered: '策略已过滤', submitting: '正在提交 Input', planning: '综合材料中', planned: '候选已生成',
+      planning: '综合材料中', planned: '候选已生成',
       awaiting_review: '等待人工批准', pending_review: '等待人工批准', staged: '已暂存待审',
       completed_rejected: '精炼完成，候选未获批准',
-      request_pending: '已有请求等待处理', startup_failed: '启动检查失败',
+      request_pending: '已有请求等待处理', startup_failed: '自动检查失败',
     }
     const dreamLabel = value => DREAM_LABELS[value] || value || '—'
 
     function DreamRun({ run }) {
       return h('details', { className: 'evo-rec' },
         h('summary', null, `${shortId(run.id, 16)} · ${dreamLabel(run.phase)} · ${fmtTime(run.createdAt)}`),
-        h('p', { className: 'evo-mono' }, `请求 ${run.requestId || '—'} · Ticket ${run.ticketId || '尚未接纳'}`),
+        h('p', { className: 'evo-mono' }, `请求 ${run.requestId || '—'}${run.timedOutAt ? ' · 已超出运行时限' : ''}`),
         h('p', { className: 'evo-hint' }, `完成时间：${fmtTime(run.completedAt)}`),
         run.lastError ? h('p', { className: 'evo-text', role: 'alert' }, typeof run.lastError === 'string' ? run.lastError : JSON.stringify(run.lastError)) : null,
         h('h3', { className: 'evo-card-subtitle' }, '证据覆盖与处置'),
@@ -852,7 +852,7 @@ window.__ModuleLoader__.load({
                   h('strong', null, item.skillId),
                   h('span', { className: 'evo-meta' }, fmtTime(item.stagedAt))),
                 h('p', { className: 'evo-mono' }, `候选 ${shortId(item.candidateId, 16)} · 摘要 ${shortId(item.bundleDigest, 12)} · 基线 ${item.baselineDigest ? shortId(item.baselineDigest, 12) : '新建'}`),
-                h('p', { className: 'evo-mono' }, `工单 ${item.ticketId} · 主体 ${item.subjectId}${evidence ? ` · 证据 ${evidence}` : ''}`),
+                h('p', { className: 'evo-mono' }, `来源请求 ${item.requestId} · 主体 ${item.subjectId}${evidence ? ` · 证据 ${evidence}` : ''}`),
                 item.description ? h('p', null, item.description) : null,
                 item.truncated ? h('p', { className: 'evo-hint' }, '内容较大，本次省略了部分正文；缩小改动后重新生成再审阅。') : null,
                 !item.truncated && review.length === 0 ? h('p', { className: 'evo-hint' }, '与当前版本没有可显示的差异。') : null,
@@ -871,7 +871,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'evo-row between' },
             h('strong', null, item.skillId),
             h('span', { className: 'evo-chip' }, item.decision === 'approved' ? (item.publication ? `v${item.publication.version}` : '未发布') : '已拒绝')),
-          h('p', { className: 'evo-mono' }, `候选 ${shortId(item.candidateId, 16)} · 工单 ${item.ticketId} · ${fmtTime(item.decidedAt)}`),
+          h('p', { className: 'evo-mono' }, `候选 ${shortId(item.candidateId, 16)} · 来源请求 ${item.requestId} · ${fmtTime(item.decidedAt)}`),
           item.decision === 'approved' && !item.publication ? h('div', { className: 'evo-row' },
             button(busy === item.candidateId ? '重试中…' : '重试发布', () => { void decide(item, 'approved') }, { disabled: Boolean(busy), kind: 'primary' })) : null)))) : null
       const liveCard = live.length ? h(Card, { title: '已发布的 harness 技能' },
@@ -920,7 +920,7 @@ window.__ModuleLoader__.load({
         setSaving(true); setError(''); setMessage('')
         try {
           await request('/dream/config', draft)
-          setMessage('AutoDream 设置已保存；自动检查在下次服务启动时执行。')
+          setMessage('AutoDream 设置已保存；自动检查每 15 分钟执行一次。')
           await load(undefined)
         } catch (failure) { setError(failure.message) }
         finally { setSaving(false) }
@@ -931,16 +931,16 @@ window.__ModuleLoader__.load({
         setSubmitting(true); setError(''); setMessage('')
         try {
           const result = await request('/dream/requests', { mode: 'manual', sessionId: sessionId.trim(), crossSession })
-          setMessage(`请求已提交：${result.request?.id || result.id || '等待策略评估'}；是否接纳以 Ticket 状态为准。`)
+          setMessage(`已创建精炼会话：${result.agentSessionId || '正在创建'}`)
           await load(undefined, false)
         } catch (failure) { setError(failure.message) }
         finally { setSubmitting(false) }
       }
       const configCard = draft ? h(Card, { title: 'AutoDream 设置' },
-        h('label', { className: 'evo-check' }, h('input', { type: 'checkbox', checked: draft.enabled === true, disabled: saving, onChange: event => setDraft(current => ({ ...current, enabled: event.target.checked })) }), '启动时自动检查精炼条件'),
+        h('label', { className: 'evo-check' }, h('input', { type: 'checkbox', checked: draft.enabled === true, disabled: saving, onChange: event => setDraft(current => ({ ...current, enabled: event.target.checked })) }), '自动检查精炼条件（每 15 分钟）'),
         h('div', { className: 'evo-row' }, [['cooldownHours', '冷却时间（小时）'], ['minSessions', '最少新增会话'], ['minPrimaryEvents', '最少新增一手证据']].map(([key, label]) => h(Field, { key, label },
           h('input', { type: 'number', min: 1, step: 1, value: draft[key] ?? '', disabled: saving, onChange: event => setDraft(current => ({ ...current, [key]: event.target.value === '' ? '' : Number(event.target.value) })) })))),
-        h('p', { className: 'evo-hint' }, '默认 24 小时、5 个会话、10 条去重一手证据，三项同时满足。完成的自动或手动精炼（含无变更）重新开始冷却；失败不计。'),
+        h('p', { className: 'evo-hint' }, '默认 24 小时、5 个会话、10 条去重一手证据，三项同时满足。完成的精炼（含无变更）与失败的尝试都会重新开始冷却，避免反复重建会话。'),
         button(saving ? '保存中…' : '保存 AutoDream 设置', save, { disabled: saving, kind: 'primary' })) : null
       return h(React.Fragment, null,
         h(Failure, { error, onRetry: () => { void load(undefined, !draft) } }),
@@ -955,16 +955,16 @@ window.__ModuleLoader__.load({
               h('span', null, `最近检查：${fmtTime(data.lastCheck?.at)}`), h('span', null, `最近尝试：${fmtTime(data.lastAttemptAt)}`),
               h('span', null, `最近完成精炼：${fmtTime(data.lastCompletedAt)}`), h('span', null, `最近发布：${fmtTime(data.lastPublishedAt)}`))),
           h(Card, { title: '手动精炼' },
-            h('div', { className: 'evo-row' }, h(Field, { label: '会话 ID' }, h('input', { type: 'text', 'aria-label': '精炼会话 ID', value: sessionId, disabled: submitting || crossSession, onChange: event => setSessionId(event.target.value) }))),
+            h('div', { className: 'evo-row' }, h(Field, { label: '精炼对象会话 ID' }, h('input', { type: 'text', 'aria-label': '精炼会话 ID', value: sessionId, disabled: submitting || crossSession, onChange: event => setSessionId(event.target.value) }))),
             h('label', { className: 'evo-check' }, h('input', { type: 'checkbox', checked: crossSession, disabled: submitting, onChange: event => setCrossSession(event.target.checked) }), '综合本安装内同一主体的跨会话材料'),
-            h('p', { className: 'evo-hint' }, '手动精炼跳过自动时间和数量门槛，仍由普通 Input → 策略评估 → Ticket → 执行器处理。技能候选与人格提案都只在你确认后才生效。'),
-            button(submitting ? '正在提交…' : '提交手动精炼', refine, { disabled: submitting, kind: 'primary' })),
-          h(Card, { title: '请求与接纳' },
+            h('p', { className: 'evo-hint' }, '手动精炼跳过自动时间和数量门槛，直接创建一个独立的精炼会话。技能候选与人格提案都只在你确认后才生效。'),
+            button(submitting ? '正在创建…' : '创建手动精炼', refine, { disabled: submitting, kind: 'primary' })),
+          h(Card, { title: '请求与运行' },
             data.requests?.length ? h('div', { className: 'evo-list' }, data.requests.map(item => h('details', { key: item.id, className: 'evo-rec' },
               h('summary', null, `${item.id} · ${dreamLabel(item.status)} · ${fmtTime(item.createdAt)}`),
-              h('p', { className: 'evo-mono' }, `Input ${item.inputId || '尚未提交'} · Ticket ${item.ticketId || '尚未接纳'}`),
+              h('p', { className: 'evo-mono' }, `会话 ${item.agentSessionId || '尚未创建'}${item.lastError ? ` · ${item.lastError}` : ''}`),
               item.reason ? h('p', null, dreamLabel(item.reason)) : null,
-              h('pre', { className: 'evo-pre' }, JSON.stringify(item, null, 2))))) : h(Empty, null, '尚无精炼请求。满足门槛不代表已提交或已接纳。')),
+              h('pre', { className: 'evo-pre' }, JSON.stringify(item, null, 2))))) : h(Empty, null, '尚无精炼请求。满足门槛后由下一次自动检查创建会话。')),
           h('p', { className: 'evo-hint' }, '本次精炼产生的技能候选在「审批」标签里等待确认；未确认前不会发布。'),
           h(Card, { title: '精炼运行' }, data.runs?.length ? h('div', { className: 'evo-list' }, data.runs.map(run => h(DreamRun, { key: run.id, run }))) : h(Empty, null, '尚无已开始的精炼运行。'))) : null)
     }
