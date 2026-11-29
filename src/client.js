@@ -59,7 +59,7 @@ window.__ModuleLoader__.load({
       .evolution-panel *{box-sizing:border-box}
       .evolution-panel h1,.evolution-panel h2,.evolution-panel h3,.evolution-panel p{margin:0}
       .evolution-panel a{color:var(--evo-brand)}
-      .evo-head{flex:none;display:flex;align-items:flex-start;justify-content:space-between;gap:18px;padding:15px 22px 13px;border-bottom:1px solid var(--evo-line);background:linear-gradient(135deg,rgba(47,111,237,.10),rgba(255,122,162,.07) 58%,transparent)}
+      .evo-head{flex:none;display:flex;align-items:flex-start;justify-content:space-between;gap:18px;padding:15px 22px 13px;border-bottom:1px solid var(--evo-line);background:linear-gradient(135deg,color-mix(in srgb,var(--evo-brand) 10%,transparent),color-mix(in srgb,var(--evo-brand) 5%,transparent) 58%,transparent)}
       .evo-head-main{min-width:0}
       .evo-kicker{margin:0 0 2px;font-size:10.5px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;color:var(--evo-fg3)}
       .evo-head h1{font-size:19px;font-weight:660;letter-spacing:.01em}
@@ -110,7 +110,7 @@ window.__ModuleLoader__.load({
       .evolution-panel input[type=text],.evolution-panel input[type=number],.evolution-panel input:not([type]),.evolution-panel select,.evolution-panel textarea{font:inherit;font-size:12.5px;color:var(--evo-fg);background:var(--evo-bg);border:1px solid var(--evo-line-strong);border-radius:8px;padding:5px 9px;height:31px;outline:none;transition:border-color .15s,box-shadow .15s}
       .evolution-panel textarea{height:auto;min-height:76px;padding:8px 10px;resize:vertical;line-height:1.55}
       .evolution-panel input[type=checkbox]{accent-color:var(--evo-brand)}
-      .evolution-panel input[type=text]:focus,.evolution-panel input[type=number]:focus,.evolution-panel input:not([type]):focus,.evolution-panel select:focus,.evolution-panel textarea:focus{border-color:var(--evo-brand);box-shadow:0 0 0 3px rgba(47,111,237,.16)}
+      .evolution-panel input[type=text]:focus,.evolution-panel input[type=number]:focus,.evolution-panel input:not([type]):focus,.evolution-panel select:focus,.evolution-panel textarea:focus{border-color:var(--evo-brand);box-shadow:0 0 0 3px color-mix(in srgb,var(--evo-brand) 16%,transparent)}
       .evolution-panel input:disabled,.evolution-panel select:disabled,.evolution-panel textarea:disabled{opacity:.55;cursor:not-allowed}
       .evo-btn{appearance:none;display:inline-flex;align-items:center;justify-content:center;gap:5px;height:31px;margin:0;padding:0 12px;border-radius:8px;border:1px solid var(--evo-line-strong);background:var(--evo-bg);color:var(--evo-fg);font:inherit;font-size:12px;font-weight:550;white-space:nowrap;cursor:pointer;transition:background .15s,border-color .15s,color .15s}
       .evo-btn:hover:not(:disabled){background:var(--evo-bg2);border-color:var(--evo-fg3)}
@@ -953,7 +953,12 @@ window.__ModuleLoader__.load({
             h('div', { className: 'evo-meta' }, h('span', null, `新增会话 ${data.lastCheck?.sessionCount ?? 0} / ${data.config?.minSessions ?? 5}`), h('span', null, `去重一手证据 ${data.lastCheck?.primaryEventCount ?? 0} / ${data.config?.minPrimaryEvents ?? 10}`)),
             h('div', { className: 'evo-hint evo-col' },
               h('span', null, `最近检查：${fmtTime(data.lastCheck?.at)}`), h('span', null, `最近尝试：${fmtTime(data.lastAttemptAt)}`),
-              h('span', null, `最近完成精炼：${fmtTime(data.lastCompletedAt)}`), h('span', null, `最近发布：${fmtTime(data.lastPublishedAt)}`))),
+              h('span', null, `最近完成精炼：${fmtTime(data.lastCompletedAt)}`), h('span', null, `最近发布：${fmtTime(data.lastPublishedAt)}`)),
+            // Only a failing check adds a line; a healthy schedule keeps the card as short as it was.
+            data.lastMaintenanceError ? h('div', { className: 'evo-alert danger', role: 'alert' },
+              h('span', null, `自动检查已连续失败 ${data.lastMaintenanceError.consecutive} 次（最近一次 ${fmtTime(data.lastMaintenanceError.at)}）：${data.lastMaintenanceError.message}`),
+              data.lastMaintenanceError.consecutive >= 3
+                ? h('p', { className: 'evo-hint' }, '连续失败 3 次以上：检查模型、会话挂载和技能库是否正常，修好后会自动复位。') : null) : null),
           h(Card, { title: '手动精炼' },
             h('div', { className: 'evo-row' }, h(Field, { label: '精炼对象会话 ID' }, h('input', { type: 'text', 'aria-label': '精炼会话 ID', value: sessionId, disabled: submitting || crossSession, onChange: event => setSessionId(event.target.value) }))),
             h('label', { className: 'evo-check' }, h('input', { type: 'checkbox', checked: crossSession, disabled: submitting, onChange: event => setCrossSession(event.target.checked) }), '综合本安装内同一主体的跨会话材料'),
