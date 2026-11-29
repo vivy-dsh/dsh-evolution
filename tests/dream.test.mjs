@@ -161,6 +161,26 @@ test('a launch failure is journaled on the request instead of being retried sile
   assert.equal(request.agentSessionId, null)
 })
 
+test('a scheduled check that throws is journaled with a consecutive count, and a passing check clears it', async t => {
+  const f = await fixture(t)
+  let failing = true
+  // `scan` is what every automatic check runs, and it throws on every pass, which is what a broken check looks like.
+  const service = createDreamService({ home: f.home, ctx: f.ctx, env: { DSH_SUBJECT_ID: subjectId },
+    fetchImpl: async () => ({ ok: true, json: async () => ({ subjectId }) }),
+    launch: async () => ({ sessionId: 'dream-run-1' }),
+    scan: async () => { if (failing) throw new Error('registry unavailable'); return { sessions: [], refs: [] } },
+  })
+  await assert.rejects(service.checked(), /registry unavailable/)
+  assert.match((await service.status()).lastMaintenanceError.message, /registry unavailable/)
+  assert.equal((await service.status()).lastMaintenanceError.consecutive, 1)
+  await assert.rejects(service.checked(), /registry unavailable/)
+  assert.equal((await service.status()).lastMaintenanceError.consecutive, 2)
+
+  failing = false
+  await service.checked()
+  assert.equal((await service.status()).lastMaintenanceError, undefined)
+})
+
 test('frozen evidence reads reject source mutation; newly appended events are deferred', async t => {
   const f = await fixture(t), request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
   await f.service.claim(body)
@@ -350,21 +370,21 @@ test('manifest serializes concurrent writes and survives reopening', async t => 
   assert.equal((await new DreamJournal(home, subjectId).read()).count, 8)
 })
 
-test('the schedule settles stale runs and checks eligibility once per real persistence identity', async t => {
-  let callback, launches = 0, settled = 0, cleanup
+test('the schedule runs one checked pass per real persistence identity', async t => {
+  let callback, checks = 0, cleanup
   const persistence = { identity: Symbol() }, appReady = { onReady: fn => { callback = fn; return () => {} } }
   const ctx = { get: name => name === 'appReady' ? appReady : name === 'sessionPersistence' ? persistence : undefined,
     effect: dispose => { cleanup = dispose() } }
-  const dream = { startup: async () => { launches++ }, maintain: async () => { settled++ } }
+  // One tick must settle stale runs and check eligibility together, so a failed check is journaled once by the service.
+  const dream = { checked: async () => { checks++ } }
   startDreamSchedule(ctx, dream)
-  assert.equal(launches, 0)
+  assert.equal(checks, 0)
   callback()
   await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
-  assert.equal(launches, 1)
-  assert.equal(settled, 1)
+  assert.equal(checks, 1)
   // A plugin reload on the same runtime must not arm a second timer.
   startDreamSchedule(ctx, dream); callback()
   await Promise.resolve(); await Promise.resolve()
-  assert.equal(launches, 1)
+  assert.equal(checks, 1)
   cleanup?.()
 })

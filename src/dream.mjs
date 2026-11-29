@@ -35,6 +35,9 @@ const inFlight = (request, state, now) => {
 }
 const writes = new Map()
 
+/** Consecutive scheduled checks that may fail before the panel reports an error, matching `Effects` in dsh-superagent. */
+export const DREAM_FAILURES_BEFORE_ERROR = 3
+
 /** Atomic, installation/subject-scoped manifest, with an OS-process lock. No model or asset bodies in this journal. */
 export class DreamJournal {
   constructor(home, subjectId) { this.dir = join(home, 'evolution', 'dream', subjectId); this.file = join(this.dir, 'manifest.json') }
@@ -213,6 +216,26 @@ export function createDreamService({ home, ctx, env = process.env, now = () => D
   }
   const ready = async () => { subjectId ??= await resolveSubject({ env, webServer: ctx.webServer, fetchImpl }); journal ??= new DreamJournal(home, subjectId); return journal }
   const timestamp = () => new Date(now()).toISOString()
+  /**
+   * Record a scheduled check that threw. Without this the failure only reached `ctx.logger.warn`, so a check that had
+   * been failing for days was visible only by comparing the manifest's timestamps by hand.
+   */
+  const failure = error => ({ at: timestamp(), message: String(error?.message ?? error), consecutive: 0 })
+  const recordFailure = async error => {
+    if (!journal) return
+    await journal.update(state => {
+      const previous = state.lastMaintenanceError
+      state.lastMaintenanceError = { ...failure(error), consecutive: (previous?.consecutive ?? 0) + 1 }
+      return null
+    })
+  }
+  /** Clear the failure record after a check that did not throw; a healthy schedule keeps no record. */
+  const clearFailure = async () => {
+    if (!journal) return
+    const state = await journal.read()
+    if (!state.lastMaintenanceError) return
+    await journal.update(current => { delete current.lastMaintenanceError; return null })
+  }
   async function status() {
     await ready()
     const state = await journal.read()
@@ -481,18 +504,30 @@ export function createDreamService({ home, ctx, env = process.env, now = () => D
     for (const requestId of expired) await abandon(requestId)
     return { timedOut: expired }
   }
-  return { status, config, request, authorize, claim, evidence, maintain,
+  /** Check eligibility once and, when it is met, launch a refinement Session; a refusal is journaled on `lastCheck`. */
+  async function startup() {
+    try { return await request({ mode: 'automatic', crossSession: true }) }
+    catch (error) {
+      if (journal) await journal.update(state => { state.lastCheck = { at: timestamp(), eligible: false, reason: 'startup_failed', error: String(error.message ?? error) }; return null })
+      throw error
+    }
+  }
+  /** One scheduled check: settle expired requests, then check eligibility, journaling any throw so the panel can report it. */
+  async function checked() {
+    try {
+      await maintain()
+      await startup()
+      await clearFailure()
+    } catch (error) {
+      await recordFailure(error)
+      throw error
+    }
+  }
+  return { status, config, request, authorize, claim, evidence, maintain, startup, checked,
     plan: body => serialized(body.requestId ?? body.sessionId, () => plan(body)), execute: body => serialized(body.requestId ?? body.sessionId, () => execute(body)),
     // An empty body keeps this a POST: the Laputa internal channel only serves POST,
     // and a body-less callComponent would arrive as GET and be refused as unknown.
     baseline: async body => { await authorize(body); return { persona: await owner('laputa', '/baseline', {}), skills: await owner('harness', '/status', {}) } },
-    startup: async () => {
-      try { return await request({ mode: 'automatic', crossSession: true }) }
-      catch (error) {
-        if (journal) await journal.update(state => { state.lastCheck = { at: timestamp(), eligible: false, reason: 'startup_failed', error: String(error.message ?? error) }; return null })
-        throw error
-      }
-    },
   }
 }
 
@@ -508,8 +543,8 @@ const started = globalThis[Symbol.for('diva.autodream.started')] ??= new Set()
  */
 export function startDreamSchedule(ctx, dream) {
   const warn = (what, error) => ctx.logger?.warn?.(`AutoDream ${what}: ${error.message}`)
-  const check = () => { void dream.startup().catch(error => warn('check', error)) }
-  const tick = () => { void dream.maintain().then(check).catch(error => warn('maintenance', error)) }
+  // The service journals each failed check itself, so the timer only has to log; `checked` keeps one record per tick.
+  const tick = () => { void dream.checked().catch(error => warn('maintenance', error)) }
   const launch = () => {
     const identity = ctx.get('sessionPersistence')?.identity
     if (!identity || started.has(identity)) return
