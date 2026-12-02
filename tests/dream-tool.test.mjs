@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { dreamToolDefinition } from '../src/dream-tool.mjs'
 
 const at = Date.parse('2026-11-10T01:00:00.000Z')
+/** A call's routing fields, without the per-call `steps` counter the tool attaches to every request. */
+const call = ([name, body]) => [name, Object.fromEntries(Object.entries(body ?? {}).filter(([key]) => key !== 'steps'))]
 
 function material() {
   return {
@@ -49,7 +51,7 @@ test('dream_refine refuses a call with no Session identity at all', async () => 
 test('dream_refine binds every command to the calling Session and keeps the claim result small', async () => {
   const { tool, calls } = fixture()
   const claimed = await tool.execute({ command: 'claim' }, session('dream-one'))
-  assert.deepEqual(calls[0], ['claim', { sessionId: 'dream-one' }])
+  assert.deepEqual(call(calls[0]), ['claim', { sessionId: 'dream-one' }])
   assert.equal(claimed.request, 'dream_1')
   assert.equal(claimed.refs, 4)
   assert.deepEqual(claimed.sessions.map(source => source.sessionId), ['session-a', 'session-b'])
@@ -61,9 +63,9 @@ test('dream_refine pages evidence by session and reads one ref in full', async (
   await assert.rejects(tool.execute({ command: 'evidence' }, session('dream-one')), /Call claim first/)
   const claimed = await tool.execute({ command: 'claim' }, session('dream-one'))
   assert.equal(claimed.request, 'dream_1')
-  assert.deepEqual(calls.at(-1), ['claim', { sessionId: 'dream-one' }])
+  assert.deepEqual(call(calls.at(-1)), ['claim', { sessionId: 'dream-one' }])
   const list = await tool.execute({ command: 'evidence' }, session('dream-one'))
-  assert.deepEqual(calls.at(-1), ['evidence', { sessionId: 'dream-one', requestId: 'dream_1' }])
+  assert.deepEqual(call(calls.at(-1)), ['evidence', { sessionId: 'dream-one', requestId: 'dream_1' }])
   assert.deepEqual(list.sessions.map(source => [source.sessionId, source.refs]), [['session-a', 3], ['session-b', 1]])
   const page = await tool.execute({ command: 'evidence', session: 'session-a', limit: 2 }, session('dream-one'))
   assert.equal(page.refs.length, 2)
@@ -136,7 +138,7 @@ test('repeated commands stay bound to the Session and reuse the cached material'
   await tool.execute({ command: 'claim' }, session('dream-one'))
   await tool.execute({ command: 'claim' }, session('dream-one'))
   // The second call carries the binding the first one established, without a request argument.
-  assert.deepEqual(calls.map(call => call[1]), [{ sessionId: 'dream-one' }, { sessionId: 'dream-one', requestId: 'dream_1' }])
+  assert.deepEqual(calls.map(entry => call(entry)[1]), [{ sessionId: 'dream-one' }, { sessionId: 'dream-one', requestId: 'dream_1' }])
   const bounded = await tool.execute({ command: 'evidence' }, session('dream-one'))
   assert.ok(bounded.sessions.length)
 })

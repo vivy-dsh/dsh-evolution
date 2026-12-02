@@ -4,7 +4,8 @@ import { registerEvolutionHttp } from './http.mjs'
 import { registerEvolutionInternal } from './internal.mjs'
 import { createLazyEvolutionStore } from './records.mjs'
 import { callComponent } from '../../_shared/ipc.mjs'
-import { createDreamService, startDreamSchedule } from './dream.mjs'
+import { createDreamService, startDreamSchedule, startDreamWatcher } from './dream.mjs'
+import { createDaydreamService, startDaydreamSchedule } from './daydream.mjs'
 import { createDreamLauncher } from './dream-session.mjs'
 
 export const name = 'dsh-evolution'
@@ -38,11 +39,15 @@ export function apply(ctx) {
     abandon: requestId => launcher.abandon(requestId),
   })
   launcher = createDreamLauncher({ ctx, dream })
+  // Daydream is the short, tool-less half: no Session, no workspace, one candidate per window at most.
+  const daydream = createDaydreamService({ home: dshHome, ctx })
   startDreamSchedule(ctx, dream)
-  const disposeHttp = registerEvolutionHttp(ctx, { dshHome, store, publishOwner, dream })
+  startDreamWatcher(ctx, dream)
+  startDaydreamSchedule(ctx, daydream)
+  const disposeHttp = registerEvolutionHttp(ctx, { dshHome, store, publishOwner, dream, daydream })
   // Cross-domain candidates arrive over the same loopback component channel the
   // console already publishes to; nothing here opens the database either.
-  const disposeInternal = registerEvolutionInternal(ctx, dshHome, store, dream)
+  const disposeInternal = registerEvolutionInternal(ctx, dshHome, store, dream, daydream)
   ctx.effect(() => async () => {
     disposeInternal()
     disposeHttp()

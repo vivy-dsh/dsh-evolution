@@ -22,6 +22,8 @@ import {
 } from './harness.mjs'
 import { applyConfig, readConfig, resetConfig } from './config.mjs'
 import { DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, RECORD_KINDS } from './records.mjs'
+import { collectApprovals } from './approvals.mjs'
+import { callComponent } from '../../_shared/ipc.mjs'
 
 const prefix = '/dsh-evolution/api'
 const DEFAULT_BODY_LIMIT = 256 * 1024
@@ -210,7 +212,7 @@ async function overviewSnapshot(paths, recordStore) {
  * @param {import('@deepseek-ai/cordis').Context} ctx
  * @param {{ dshHome: string, store: object, publishOwner?: object }} options the store handle is lazy: nothing opens until a route needs it
  */
-export function registerEvolutionHttp(ctx, { dshHome, store, publishOwner, dream }) {
+export function registerEvolutionHttp(ctx, { dshHome, store, publishOwner, dream, daydream }) {
   return ctx.webServer.register({
     kind: 'prefix',
     path: prefix,
@@ -240,6 +242,24 @@ export function registerEvolutionHttp(ctx, { dshHome, store, publishOwner, dream
         const paths = () => resolveHarnessPaths(ctx, dshHome)
 
         if (dream && route === '/dream' && req.method === 'GET') return send(res, 200, await dream.status())
+        if (daydream && route === '/daydream' && req.method === 'GET') return send(res, 200, await daydream.status())
+        // One read over three owners. Writes stay on each owner's own route, digest and confirm included.
+        if (route === '/approvals' && req.method === 'GET') {
+          const scope = String(query.get('scope') ?? 'global')
+          const sessionId = scope.startsWith('session:') ? scope.slice('session:'.length) : undefined
+          if (scope !== 'global' && !sessionId) return fail(400, 'INVALID_SCOPE', '未知的审批范围', '使用 scope=global 或 scope=session:<id>')
+          try {
+            return send(res, 200, await collectApprovals({ sessionId, call: (name, path, body) => callComponent({ home: dshHome, name, path, body }) }))
+          } catch (error) {
+            // Even a total failure answers with a shape the panel can render.
+            return send(res, 200, { ok: true, scope, partial: true, failed: ['harness', 'laputa', 'memory'], total: 0, globalTotal: 0, items: [], error: String(error?.message ?? error) })
+          }
+        }
+        if (daydream && route === '/daydream/config' && req.method === 'POST') {
+          if (!requireJson(req, fail)) return
+          const body = await readBody(req)
+          return send(res, 200, await daydream.config(body.patch ?? body))
+        }
         if (dream && ['/dream/config', '/dream/requests', '/dream/refine'].includes(route) && req.method === 'POST') {
           if (!requireJson(req, fail)) return
           const body = await readBody(req)
