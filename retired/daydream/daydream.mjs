@@ -164,8 +164,14 @@ const renderCatalog = catalog => catalog.map(skill => `- ${skill.id} (${skill.ow
  * @returns {Promise<{text: string, usage?: object, finish?: object}>} the answer.
  */
 async function ask(ctx, request) {
+  // `ctx.get` reads a service without making it a hard dependency: the console must keep starting
+  // when the model runtime is absent, and a window then fails with a reason the panel can show.
+  const runtime = typeof ctx?.get === 'function' ? ctx.get('llm') : ctx?.llm
+  if (!runtime || typeof runtime.stream !== 'function') {
+    throw Object.assign(new Error('daydream: no model service is available'), { code: 'DAYDREAM_NO_LLM' })
+  }
   let text = '', authoritative, usage, finish
-  for await (const chunk of llm.stream({ ...request, ...(request?.signal ? { signal: request.signal } : {}) })) {
+  for await (const chunk of runtime.stream({ ...request, ...(request?.signal ? { signal: request.signal } : {}) })) {
     if (chunk === null || typeof chunk !== 'object') continue
     if (chunk.type === 'text-delta') text += chunk.text
     else if (chunk.type === 'block-end' && chunk.block?.type === 'text') authoritative = chunk.block.text
@@ -403,7 +409,9 @@ export function startDaydreamSchedule(ctx, dream) {
         const running = inflight.get(sessionId)
         if (running) { running.abort(); inflight.delete(sessionId) }
         const counter = readCounter(sessionId)
-        counter.turns = 0; counter.tools = 0
+        // The person started a new turn: tools restart per turn, but user turns accumulate across turns
+        // until a window actually runs. Otherwise `minTurns` can never be reached (it was always 1).
+        counter.tools = 0
         return
       }
       if (event?.type !== 'turn/end') return
@@ -430,7 +438,22 @@ export function startDaydreamSchedule(ctx, dream) {
             counter.turns = 0; counter.tools = 0
             ctx.logger?.debug?.(`[daydream] ${window.verdict} in ${Date.now() - started}ms`)
           })
-          .catch(error => ctx.logger?.warn?.(`[daydream] window failed: ${error?.message ?? error}`))
+          .catch(async error => {
+            const reason = clip(error?.message ?? String(error), 200)
+            ctx.logger?.warn?.(`[daydream] window failed: ${reason}`)
+            // A failed window is still a window: the panel reads the journal, so an unrecorded failure
+            // looks exactly like a feature that never ran.
+            try {
+              await dream.record(sessionId, {
+                id: `daydream_${randomUUID()}`, at: new Date().toISOString(), sessionId,
+                turns: [sinceTurn, counter.lastTurn ?? -1], verdict: 'failed', calls: 0, refs: 0,
+                skillId: null, candidateId: null, reason,
+              }, { lastTurn: counter.reviewedTurn })
+            } catch (recordError) {
+              ctx.logger?.warn?.(`[daydream] failed window was not recorded: ${recordError?.message ?? recordError}`)
+            }
+            counter.turns = 0; counter.tools = 0
+          })
           .finally(() => { inflight.delete(sessionId) })
       }, settings.delayMs)
       timers.set(sessionId, timer)

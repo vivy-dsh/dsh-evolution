@@ -11,6 +11,8 @@ const SESSION_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const STATE_MAX_BYTES = 16 * 1024 * 1024
 const TAIL_MAX_BYTES = 2 * 1024 * 1024
 const CASES_MAX_BYTES = 4 * 1024 * 1024
+const OWNER_STATE_MAX_BYTES = 8 * 1024 * 1024
+const ARCHIVE_MANIFEST_MAX_BYTES = 16 * 1024 * 1024
 
 /** An error carrying a stable code and an optional operator hint. */
 export class EvolutionError extends Error {
@@ -272,6 +274,144 @@ export function stripHistory(records) {
       error: edit?.error ?? null,
     })),
   }))
+}
+
+/** List fields of one refinement record; the before/after entry snapshots are dropped on purpose. */
+export function refinementMeta(record, sessionKey = null) {
+  const edits = Array.isArray(record?.appliedEdits) ? record.appliedEdits : []
+  let applied = 0
+  for (const edit of edits) if (edit?.applied !== false) applied += 1
+  return {
+    id: typeof record?.id === 'string' ? record.id : '',
+    summary: typeof record?.summary === 'string' ? record.summary : '',
+    scope: record?.scope === 'session' || sessionKey ? 'session' : 'global',
+    committedAt: typeof record?.committedAt === 'string' ? record.committedAt : null,
+    sessionKey,
+    rollbackOf: typeof record?.rollbackOf === 'string' ? record.rollbackOf : null,
+    applied,
+    rejected: edits.length - applied,
+  }
+}
+
+/**
+ * Merge the global and per-session refinement journals, newest first, keeping at
+ * most `limit` rows. Only list fields travel: a refinement's before/after
+ * snapshots are whole entries, and no panel needs them to say what happened.
+ */
+export async function readRefinements(home, limit = 50) {
+  const size = Number.isFinite(limit) && limit > 0 ? limit : 50
+  const rows = []
+  const collect = (records, sessionKey = null) => {
+    for (const record of records) {
+      if (record === null || typeof record !== 'object' || Array.isArray(record)) continue
+      rows.push(refinementMeta(record, sessionKey))
+    }
+  }
+  collect(await readJsonlTail(join(home, 'refinements.jsonl'), size))
+  let dirents = []
+  try { dirents = await readdir(join(home, 'sessions'), { withFileTypes: true }) } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+  const tails = await Promise.all(dirents
+    .map(dirent => dirent.isDirectory() && SESSION_KEY.test(dirent.name) ? dirent.name : null)
+    .filter(Boolean)
+    .map(async key => ({
+      key,
+      records: await readJsonlTail(join(home, 'sessions', key, 'refinements.jsonl'), size).catch(() => []),
+    })))
+  for (const tail of tails) collect(tail.records, tail.key)
+  return rows
+    .sort((a, b) => String(b.committedAt ?? '').localeCompare(String(a.committedAt ?? '')))
+    .slice(0, size)
+}
+
+/** Published skills the owner reports live; a missing owner store means nothing has been published. */
+export async function readLiveSkills(home) {
+  const text = await readText(join(home, 'skill-owner', 'owner-state.json'), OWNER_STATE_MAX_BYTES)
+  if (text === null) return []
+  let parsed
+  try { parsed = JSON.parse(text) } catch (error) {
+    throw new EvolutionError('STATE_INVALID', `owner-state.json 解析失败：${error.message}`, '检查技能所有者存储是否被中途写入或手工修改')
+  }
+  const live = parsed?.live
+  if (live === null || typeof live !== 'object' || Array.isArray(live)) return []
+  return Object.entries(live)
+    .filter(([, item]) => item !== null && typeof item === 'object')
+    .map(([key, item]) => ({
+      skillId: typeof item.skillId === 'string' && item.skillId ? item.skillId : key,
+      version: Number.isFinite(item.version) ? item.version : null,
+      bundleDigest: typeof item.bundleDigest === 'string' ? item.bundleDigest : '',
+      publicationId: typeof item.publicationId === 'string' ? item.publicationId : '',
+      publishedAt: typeof item.publishedAt === 'string' ? item.publishedAt : null,
+    }))
+    .sort((a, b) => String(b.publishedAt ?? '').localeCompare(String(a.publishedAt ?? '')))
+}
+
+/** Newest ISO timestamp among the values that parse, or null when none does. */
+function latestStamp(values) {
+  let latest = null
+  for (const value of values) {
+    if (typeof value !== 'string' || !value) continue
+    const parsed = Date.parse(value)
+    if (!Number.isNaN(parsed) && (latest === null || parsed > latest)) latest = parsed
+  }
+  return latest === null ? null : new Date(latest).toISOString()
+}
+
+/** Sum one retired journal family; a missing or unreadable archive reads as zero, never as an error. */
+async function archiveStats(dir, listField, stampsOf) {
+  let dirents
+  try { dirents = await readdir(dir, { withFileTypes: true }) } catch { return { count: 0, lastAt: null, oversized: false, sizeBytes: 0 } }
+  let count = 0
+  let oversized = false
+  let sizeBytes = 0
+  const stamps = []
+  for (const dirent of dirents) {
+    if (!dirent.isDirectory()) continue
+    const path = join(dir, dirent.name, 'manifest.json')
+    let manifest
+    try {
+      const text = await readText(path, ARCHIVE_MANIFEST_MAX_BYTES)
+      if (text === null) {
+        // The real AutoDream manifest is tens of MB. Reading it would cost far more than the
+        // number is worth, so report the archive as uncounted (size + mtime) instead of "0".
+        const info = await stat(path).catch(() => null)
+        if (info !== null) {
+          oversized = true
+          sizeBytes += info.size
+          stamps.push(info.mtime.toISOString())
+        }
+        continue
+      }
+      manifest = JSON.parse(text)
+    } catch { continue }
+    if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) continue
+    const list = Array.isArray(manifest[listField]) ? manifest[listField] : []
+    count += list.length
+    for (const stamp of stampsOf(manifest, list)) if (typeof stamp === 'string' && stamp) stamps.push(stamp)
+  }
+  return { count: oversized ? null : count, lastAt: latestStamp(stamps), oversized, sizeBytes }
+}
+
+/**
+ * Counts from the retired journals under `$DSH_HOME/evolution`: how many AutoDream
+ * requests and old daydream windows exist, and when the last one happened. Both are
+ * archives now, so a missing or broken store reads as zero instead of failing the
+ * page that reports on it. `dshHome` falls back to `home` for callers that only
+ * have the harness root.
+ */
+export async function readArchive(home, dshHome) {
+  const root = join(typeof dshHome === 'string' && dshHome ? dshHome : home, 'evolution')
+  const dream = await archiveStats(join(root, 'dream'), 'requests', (manifest, requests) => [
+    manifest.lastCompletedAt,
+    manifest.lastAttemptAt,
+    ...requests.map(item => item?.completedAt ?? item?.createdAt),
+  ])
+  const daydream = await archiveStats(join(root, 'daydream'), 'windows', (_manifest, windows) => windows.map(item => item?.at))
+  return {
+    dream: { requests: dream.count, lastAt: dream.lastAt, oversized: dream.oversized, sizeBytes: dream.sizeBytes },
+    daydream: { windows: daydream.count, lastAt: daydream.lastAt, oversized: daydream.oversized, sizeBytes: daydream.sizeBytes },
+  }
 }
 
 /** Read the gate-verdict audit trail. */

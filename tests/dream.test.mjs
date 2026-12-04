@@ -1,540 +1,453 @@
-import test from 'node:test'
+/**
+ * AutoDream v2: the gate keeps its old timing, everything behind it is one tool-less call.
+ * These cases pin the three things that could quietly go wrong: a dream that reads material it
+ * should not, a proposal that reaches a file without a human, and a no-op that looks like a crash.
+ */
+import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createHash } from 'node:crypto'
-import { DreamJournal, createDreamService, dreamGate, primaryEvidence, scanDreamEvidence, startDreamSchedule, DREAM_DEFAULTS, DREAM_RUN_TIMEOUT_MS } from '../src/dream.mjs'
+import {
+  boundDreamEvidence,
+  createDreamService,
+  dreamGate,
+  DREAM_DEFAULTS,
+  DreamJournal,
+  parseDreamReply,
+  primaryEvidence,
+  renderPersonaBlock,
+  renderTurns,
+  scanDreamEvidence,
+  signalOfText,
+} from '../src/dream.mjs'
+import {
+  DEFAULT_DREAM_PROMPT,
+  DREAM_SCHEMA,
+  listDreamPromptVersions,
+  loadDreamPrompt,
+  missingDreamPlaceholders,
+  readDreamPromptVersion,
+  renderDreamPrompt,
+  restoreDreamPrompt,
+  saveDreamPrompt,
+} from '../src/dream-prompt.mjs'
 
-const subjectId = 'subject_12345678-1234-4234-8234-123456789012'
-const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
-function events(id) {
-  return [
-    { seq: 0, type: 'turn/start', data: { turn: 1 } },
-    // A correction, so the fixture carries a real signal: the gate now refuses runs whose material has
-    // plenty of events and nothing to learn from.
-    { seq: 1, type: 'user/message', data: { id, source: { kind: 'user' }, content: [{ text: `instead of pwsh use bash: fix ${id}` }] } },
-    { seq: 2, type: 'tool/call', data: { turn: 1, callId: `call-${id}`, name: 'pwsh', arguments: '{"command":"node --test"}' } },
-    { seq: 3, type: 'tool/result', data: { turn: 1, message: { toolCallId: `call-${id}`, content: 'test passed' } } },
-    { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
-    { seq: 5, type: 'turn/start', data: { turn: 2 } },
-    { seq: 6, type: 'user/message', data: { id: 'active', source: { kind: 'user' } } },
-  ]
+const SUBJECT = 'subject_9a005bfc-1111-4222-8333-444455556666'
+const dirs = []
+function home() {
+  const root = mkdtempSync(join(tmpdir(), 'dream-v2-'))
+  dirs.push(root)
+  return root
 }
-function fixture(t, { owner, count = 5, workspace = '/registered', now } = {}) {
-  let subject = subjectId
-  const launched = [], abandoned = [], logs = Object.fromEntries(Array.from({ length: count }, (_, i) => [`session-${i}`, events(String(i))]))
-  const persistence = { identity: Symbol(), flush: async () => {}, open: async id => ({ inheritedEventCount: 0, read: async (offset = 0, length) => ({ events: logs[id].slice(offset, length === undefined ? undefined : offset + length) }), close: async () => {} }) }
-  const ctx = { webServer: { port: 9999 }, get: name => name === 'sessionPersistence' ? persistence : name === 'workspaceRegistry' ? { list: () => [{ path: workspace, sessionIds: Object.keys(logs) }] } : undefined }
-  const fetchImpl = async () => ({ ok: true, json: async () => ({ subjectId: subject }) })
-  return mkdtemp(join(tmpdir(), 'dream-test-')).then(path => {
-    const home = path; t.after(() => rm(home, { recursive: true, force: true }))
-    const service = createDreamService({ home, ctx, env: { DSH_SUBJECT_ID: subjectId }, fetchImpl,
-      owner: owner ?? (async () => ({})),
-      launch: async request => { launched.push(request); return { sessionId: `dream-run-${launched.length}` } },
-      abandon: async requestId => { abandoned.push(requestId) },
-      ...(now ? { now } : {}),
-    })
-    return { home, service, logs, launched, abandoned, ctx, setSubject: value => { subject = value } }
-  })
+test.afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+
+const at = ms => new Date(ms).toISOString()
+const T0 = Date.parse('2026-12-04T00:00:00.000Z')
+
+function state(extra = {}) {
+  return {
+    version: 1,
+    config: { ...DREAM_DEFAULTS },
+    cursors: {},
+    runs: [],
+    lastCompletedAt: null,
+    lastEmptyAt: null,
+    lastFailedAt: null,
+    consecutiveFailures: 0,
+    lastCheck: null,
+    ...extra,
+  }
 }
-/** Run one request up to a submitted plan, with every later call bound to its own Session. */
-async function planned(f, candidates = []) {
-  const request = await f.service.request({ mode: 'automatic' })
-  const body = { requestId: request.id, sessionId: request.agentSessionId }
-  await f.service.claim(body)
-  const evidence = await f.service.evidence(body)
-  const factCards = evidence.sessions.map(session => ({ sessionId: session.sessionId, insight: 'Verified source result', refs: session.facts.map(fact => fact.ref.id) }))
-  const coverage = factCards.flatMap(card => card.refs)
-  const plan = { factCards, coverage, candidates: candidates.map(candidate => ({ ...candidate, refs: candidate.refs ?? coverage })) }
-  await f.service.plan({ ...body, plan })
-  return { body, plan, request }
+function seed(homeDir, journalState) {
+  const dir = join(homeDir, 'evolution', 'dream', SUBJECT)
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'dream.json'), JSON.stringify(journalState))
+  return dir
+}
+const known = (ms = T0) => ({ sessions: [{ sessionId: 's1' }], refs: refs(5, ms) })
+function refs(count, ms = T0, text = '别用那种腔调') {
+  return Array.from({ length: count }, (_, index) => ({
+    id: `event:${String(index).padStart(64, '0')}`,
+    sessionId: 's1',
+    seq: index + 1,
+    at: at(ms),
+    text: `${text} ${index}`,
+    signal: signalOfText(text),
+  }))
 }
 
-test('primary source gate excludes open turns, synthetic messages, inherited/fork and generated sessions', () => {
-  const log = events('one')
-  log.splice(2, 0, { seq: 1.5, type: 'user/message', data: { source: { kind: 'dsh-superagent' } } })
-  assert.equal(primaryEvidence({ sessionId: 's', events: log }).length, 2)
-  assert.equal(primaryEvidence({ sessionId: 'worker-x', events: log }).length, 0)
-  assert.equal(primaryEvidence({ sessionId: 'dream-abc', events: log }).length, 0)
-  assert.equal(primaryEvidence({ sessionId: 's', events: log, inheritedEventCount: 4 }).length, 0)
-  log.find(event => event.type === 'tool/call').data.name = 'subagent'
-  assert.equal(primaryEvidence({ sessionId: 's', events: log }).length, 1)
-})
-
-test('the gate needs new material, and the cycle anchors on completion, failure or an analyzed no-op', () => {
-  const state = { config: DREAM_DEFAULTS, consumed: [] }
-  const refs = Array.from({ length: 10 }, (_, i) => ({ id: i, sessionId: `s${i % 5}` }))
-  assert.equal(dreamGate(state, { refs }).eligible, true)
-  assert.equal(dreamGate(state, { refs: refs.slice(0, 4) }).reason, 'insufficient_evidence')
-  assert.equal(dreamGate(state, { refs: [] }).reason, 'insufficient_sessions')
-  // A productive run and a failure both start the long cycle; otherwise a run that already died is
-  // retried by every tick for as long as the process lives.
-  state.lastCompletedAt = new Date().toISOString()
-  assert.equal(dreamGate(state, { refs }).reason, 'cooldown')
-  state.lastFailedAt = new Date().toISOString()
-  assert.equal(dreamGate(state, { refs }, Date.now() + 6 * 3600000).reason, 'cooldown')
-  assert.equal(dreamGate(state, { refs }, Date.now() + 13 * 3600000).eligible, true)
-  // An analyzed no-op only starts the short cycle: it must not spend the window it just cleared.
-  const empty = { config: DREAM_DEFAULTS, consumed: [], lastEmptyAt: new Date().toISOString() }
-  assert.equal(dreamGate(empty, { refs }).reason, 'cooldown_empty')
-  assert.equal(dreamGate(empty, { refs }, Date.now() + 3 * 3600000).eligible, true)
-})
-
-test('a failing run backs off: 12h, then 24h, then 48h, and a completion resets the streak', () => {
-  const refs = Array.from({ length: 10 }, (_, i) => ({ id: i, sessionId: `s${i}` }))
-  const failedAt = new Date().toISOString()
-  const state = { config: DREAM_DEFAULTS, consumed: [], lastFailedAt: failedAt, consecutiveFailures: 1 }
-  assert.equal(dreamGate(state, { refs }, Date.now() + 6 * 3600000).reason, 'cooldown')
-  assert.equal(dreamGate(state, { refs }, Date.now() + 13 * 3600000).eligible, true)
-  state.consecutiveFailures = 2
-  assert.equal(dreamGate(state, { refs }, Date.now() + 13 * 3600000).reason, 'cooldown')
-  assert.equal(dreamGate(state, { refs }, Date.now() + 25 * 3600000).eligible, true)
-  state.consecutiveFailures = 6
-  assert.equal(dreamGate(state, { refs }, Date.now() + 8 * 24 * 3600000).eligible, true, 'capped at one week')
-  // A run that finishes resets the streak, so the next failure waits 12h again.
-  state.consecutiveFailures = 0
-  state.lastCompletedAt = failedAt
-  assert.equal(dreamGate(state, { refs }, Date.now() + 13 * 3600000).eligible, true)
-})
-
-test('signalOf separates a correction, a standing preference and a failure from ordinary chatter', async t => {
-  const { signalOf } = await import('../src/dream.mjs')
-  const say = text => signalOf({ type: 'user/message', data: { content: [{ type: 'text', text }] } })
-  assert.equal(say('别再用 pwsh 了，用 bash'), 'correction')
-  assert.equal(say('以后都先跑 lint'), 'preference')
-  assert.equal(say('帮我看看这个报错'), 'none')
-  assert.equal(signalOf({ type: 'tool/result', data: { isError: true, message: { content: [{ type: 'text', text: 'boom' }] } } }), 'failure')
-  assert.equal(signalOf({ type: 'tool/result', data: { message: { content: [{ type: 'text', text: 'all green' }] } } }), 'none')
-})
-
-test('a run with plenty of events and nothing to learn from is not eligible', () => {
-  const flat = Array.from({ length: 10 }, (_, index) => ({ id: index, sessionId: 's0', signal: 'none' }))
-  const state = { config: DREAM_DEFAULTS, consumed: [] }
-  assert.equal(dreamGate(state, { refs: flat }).reason, 'insufficient_signal')
-  const useful = [...flat.slice(0, 2), ...Array.from({ length: 3 }, (_, index) => ({ id: `c${index}`, sessionId: 's0', signal: 'correction' }))]
-  assert.equal(dreamGate(state, { refs: useful }).eligible, true)
-  // Refs frozen before the field existed must not make an old manifest ineligible.
-  const legacy = flat.map(({ signal, ...rest }) => rest)
-  assert.equal(dreamGate(state, { refs: legacy }).eligible, true)
-})
-
-test('claim reports the signal mix, and the run keeps it after the snapshot is gone', async t => {
-  const f = await fixture(t), request = await f.service.startup()
-  const body = { requestId: request.id, sessionId: request.agentSessionId }
-  const claimed = await f.service.claim(body)
-  assert.ok(claimed.run?.id)
-  const signals = (await f.service.status()).runs[0].signals
-  assert.ok(signals.correction >= 1, 'the fixture session carries a correction')
-  await f.service.evidence(body)
-  const settled = await f.service.plan({ ...body, plan: { factCards: [], coverage: [], candidates: [] } }).catch(error => error)
-  assert.ok(settled)
-})
-
-test('config refuses fractional material thresholds and preserves committed settings after refusal', async t => {
-  const f = await fixture(t)
-  await assert.rejects(f.service.config({ minSessions: 1.5 }), /Invalid Dream setting/)
-  await assert.rejects(f.service.config({ minPrimaryEvents: 1.5 }), /Invalid Dream setting/)
-  assert.equal((await f.service.status()).config.minSessions, DREAM_DEFAULTS.minSessions)
-})
-
-test('scan uses only registered source storage and deduplicates primary event identity', async t => {
-  const f = await fixture(t)
-  f.logs['session-duplicate'] = f.logs['session-0']
-  f.logs['worker-evaluation'] = events('generated')
-  const result = await scanDreamEvidence(f.ctx)
-  assert.equal(result.refs.length, 10)
-  assert.equal(result.refs.some(ref => ref.sessionId.startsWith('worker-')), false)
-})
-
-test('startup launches one refinement Session bound to the request and starts the cooldown', async t => {
-  const f = await fixture(t)
-  const request = await f.service.startup()
-  assert.equal(request.status, 'running')
-  assert.equal(f.launched.length, 1)
-  assert.equal(f.launched[0].workspacePath, '/registered')
-  assert.match(f.launched[0].title, /^自动精炼 \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/)
-  assert.match(f.launched[0].prompt, /dream_refine tool/)
-  // The journal is the only binding: the caller never supplies the Session it was given.
-  assert.equal(request.agentSessionId, 'dream-run-1')
-  await f.service.startup()
-  assert.equal(f.launched.length, 1)
-  assert.equal((await f.service.status()).lastCompletedAt, undefined)
-})
-
-test('manual requests bypass counts but never the Session binding or the subject identity', async t => {
-  const f = await fixture(t, { count: 1 })
-  assert.equal((await f.service.startup()).reason, 'insufficient_evidence')
-  await assert.rejects(f.service.request({ mode: 'manual' }), /current sessionId/)
-  const request = await f.service.request({ sessionId: 'session-0' })
-  assert.equal(request.snapshot.sessions.length, 1)
-  assert.equal(request.agentSessionId, 'dream-run-1')
-  await assert.rejects(f.service.claim({ requestId: request.id }), /requires a Session/)
-  await assert.rejects(f.service.claim({ requestId: request.id, sessionId: 'dream-other' }), /No Dream request owns this call/)
-  await assert.rejects(f.service.claim({ requestId: request.id, sessionId: request.agentSessionId, subjectId: 'subject_00000000-0000-4000-8000-000000000000' }), /subject mismatch/)
-  assert.equal((await f.service.claim({ requestId: request.id, sessionId: request.agentSessionId })).run.phase, 'planning')
-})
-
-test('a second run cannot start while one is still expecting work', async t => {
-  const f = await fixture(t)
-  await f.service.startup()
-  // Fresh evidence would pass the gate once the cooldown is over; the live run is what still holds it.
-  f.logs['session-extra'] = events('extra')
-  const second = await f.service.request({ mode: 'manual', crossSession: true })
-  assert.equal(second.reason, 'in_progress')
-  assert.equal(f.launched.length, 1)
-})
-
-test('a run that outlives its deadline is settled and its Session released', async t => {
-  const f = await fixture(t)
-  const request = await f.service.startup()
-  await f.service.claim({ requestId: request.id, sessionId: request.agentSessionId })
-  const state = await f.service.status()
-  const deadline = Date.parse(state.runs[0].deadlineAt)
-  assert.equal(deadline - Date.now() > DREAM_RUN_TIMEOUT_MS - 60000, true)
-  // Pretend the clock moved past the deadline without waiting two hours.
-  const later = createDreamService({ home: f.home, ctx: f.ctx, env: { DSH_SUBJECT_ID: subjectId }, now: () => deadline + 25 * 3600000,
-    fetchImpl: async () => ({ ok: true, json: async () => ({ subjectId }) }),
-    launch: async () => ({ sessionId: 'dream-run-2' }), abandon: async id => { f.abandoned.push(id) } })
-  const { timedOut } = await later.maintain()
-  assert.equal(timedOut.length, 1)
-  assert.deepEqual(f.abandoned, [request.id])
-  const settled = (await later.status()).runs[0]
-  assert.equal(settled.phase, 'blocked')
-  assert.match(settled.lastError, /deadline/)
-  // Settling is idempotent, and a timed-out run no longer holds the gate.
-  assert.equal((await later.maintain()).timedOut.length, 0)
-  assert.equal((await later.request({ mode: 'manual', crossSession: true })).agentSessionId, 'dream-run-2')
-})
-
-test('a launch failure is journaled on the request instead of being retried silently', async t => {
-  const f = await fixture(t), ctx = f.ctx
-  const failing = createDreamService({ home: f.home, ctx, env: { DSH_SUBJECT_ID: subjectId },
-    fetchImpl: async () => ({ ok: true, json: async () => ({ subjectId }) }),
-    launch: async () => { throw new Error('preset missing') },
+describe('gate: the retired engine\'s timing, unchanged', () => {
+  test('disabled / cooldown / short empty cooldown', () => {
+    const base = state()
+    assert.equal(dreamGate({ ...base, config: { ...DREAM_DEFAULTS, enabled: false } }, known(), T0).reason, 'disabled')
+    assert.equal(dreamGate({ ...base, lastCompletedAt: at(T0 - 3600000) }, known(), T0).reason, 'cooldown')
+    assert.equal(dreamGate({ ...base, lastEmptyAt: at(T0 - 3600000) }, known(), T0).reason, 'cooldown_empty')
+    assert.equal(dreamGate({ ...base, lastEmptyAt: at(T0 - 7200000) }, known(), T0).eligible, true)
   })
-  await assert.rejects(failing.request({ mode: 'automatic' }), /preset missing/)
-  const [request] = (await failing.status()).requests
-  assert.equal(request.status, 'failed')
-  assert.match(request.lastError, /preset missing/)
-  assert.equal(request.agentSessionId, null)
-})
 
-test('a scheduled check that throws is journaled with a consecutive count, and a passing check clears it', async t => {
-  const f = await fixture(t)
-  let failing = true
-  // `scan` is what every automatic check runs, and it throws on every pass, which is what a broken check looks like.
-  const service = createDreamService({ home: f.home, ctx: f.ctx, env: { DSH_SUBJECT_ID: subjectId },
-    fetchImpl: async () => ({ ok: true, json: async () => ({ subjectId }) }),
-    launch: async () => ({ sessionId: 'dream-run-1' }),
-    scan: async () => { if (failing) throw new Error('registry unavailable'); return { sessions: [], refs: [] } },
+  test('a failure backs off 12h, then 24h, capped at a week', () => {
+    const failedOnce = state({ lastFailedAt: at(T0 - 13 * 3600000), consecutiveFailures: 1 })
+    assert.equal(dreamGate(failedOnce, known(), T0).eligible, true)
+    const failedThirteen = state({ lastFailedAt: at(T0 - 13 * 3600000), consecutiveFailures: 2 })
+    assert.equal(dreamGate(failedThirteen, known(), T0).reason, 'cooldown')
+    assert.equal(dreamGate({ ...failedThirteen, lastFailedAt: at(T0 - 25 * 3600000) }, known(), T0).eligible, true)
+    const capped = state({ lastFailedAt: at(T0 - 100 * 3600000), consecutiveFailures: 12 })
+    assert.equal(dreamGate(capped, known(), T0).reason, 'cooldown')
   })
-  await assert.rejects(service.checked(), /registry unavailable/)
-  assert.match((await service.status()).lastMaintenanceError.message, /registry unavailable/)
-  assert.equal((await service.status()).lastMaintenanceError.consecutive, 1)
-  await assert.rejects(service.checked(), /registry unavailable/)
-  assert.equal((await service.status()).lastMaintenanceError.consecutive, 2)
 
-  failing = false
-  await service.checked()
-  assert.equal((await service.status()).lastMaintenanceError, undefined)
+  test('needs one session with five owner messages, and at least one of them a signal', () => {
+    assert.equal(dreamGate(state(), { sessions: [], refs: [] }, T0).reason, 'insufficient_sessions')
+    assert.equal(dreamGate(state(), { sessions: [{ sessionId: 's1' }], refs: refs(3) }, T0).reason, 'insufficient_evidence')
+    const flat = refs(5).map(ref => ({ ...ref, signal: 'none' }))
+    assert.equal(dreamGate(state(), { sessions: [{ sessionId: 's1' }], refs: flat }, T0).reason, 'insufficient_signal')
+    assert.equal(dreamGate(state(), known(), T0).eligible, true)
+  })
+
+  test('the early check judges nothing it did not measure', () => {
+    // No material scanned yet: the gate must not report a signal problem it cannot know about.
+    const verdict = dreamGate(state(), { sessions: [], refs: [] }, T0)
+    assert.equal(verdict.reason, 'insufficient_sessions')
+    assert.equal(verdict.sessionCount, 0)
+  })
 })
 
-test('frozen evidence reads reject source mutation; newly appended events are deferred', async t => {
-  const f = await fixture(t), request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
-  await f.service.claim(body)
-  f.logs['session-0'].push({ seq: 7, type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
-  assert.equal((await f.service.evidence(body)).sessions[0].facts.length, 2)
-  f.logs['session-0'][1].data.content = 'rewritten'
-  await assert.rejects(f.service.evidence(body), /digest mismatch/)
+describe('material: only what he said', () => {
+  test('keeps owner messages, drops injected ones, inherited copies and anything before the cursor', () => {
+    const events = [
+      { type: 'user/message', seq: 1, time: T0, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '继承来的' }] } },
+      { type: 'user/message', seq: 2, time: T0, data: { source: { kind: 'plugin' }, content: [{ type: 'text', text: 'harness 注入块' }] } },
+      { type: 'assistant/message', seq: 3, time: T0, data: { message: { content: [{ type: 'text', text: '我的回答' }] } } },
+      { type: 'tool/call', seq: 4, time: T0, data: { name: 'pwsh', arguments: {} } },
+      { type: 'user/message', seq: 5, time: T0, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '别用那种腔调' }] } },
+    ]
+    // A fork copies the parent's prefix: everything below `inheritedEventCount` is not his fresh word here.
+    const kept = primaryEvidence({ sessionId: 's1', events, inheritedEventCount: 5, cursor: 0 })
+    assert.equal(kept.length, 1)
+    assert.equal(kept[0].text, '别用那种腔调')
+    assert.equal(kept[0].signal, 'correction')
+    assert.match(kept[0].id, /^event:[a-f0-9]{64}$/)
+    assert.deepEqual(primaryEvidence({ sessionId: 's1', events, cursor: 5 }), [])
+  })
+
+  test('clips a long message instead of sending it whole', () => {
+    const events = [{ type: 'user/message', seq: 1, time: T0, data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'x'.repeat(5000) }] } }]
+    assert.equal(primaryEvidence({ sessionId: 's1', events, clipChars: 800 })[0].text.length, 801)
+  })
+
+  test('bounds the material by sessions, refs and characters, and reports what it dropped', () => {
+    const make = id => refs(3).map((ref, index) => ({ ...ref, sessionId: id, seq: index + 1 }))
+    const snapshot = {
+      sessions: [{ sessionId: 's1' }, { sessionId: 's2' }, { sessionId: 's3' }, { sessionId: 's4' }],
+      refs: [...make('s1'), ...make('s2'), ...make('s3'), ...make('s4')],
+    }
+    const bounded = boundDreamEvidence(snapshot, { ...DREAM_DEFAULTS, maxSessions: 2, maxRefs: 4 })
+    assert.equal(bounded.sessions.length, 2)
+    assert.equal(bounded.refs.length, 4)
+    assert.equal(bounded.truncated, 2, 'two of the second session’s three messages did not fit')
+    assert.deepEqual([...new Set(bounded.refs.map(ref => ref.sessionId))], ['s1', 's2'])
+  })
+
+  test('reads through persistence, skipping internal sessions', async () => {
+    const events = {
+      s1: [{ type: 'user/message', seq: 1, time: T0, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '别用那种腔调' }] } }],
+      'worker-1': [{ type: 'user/message', seq: 1, time: T0, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '内部' }] } }],
+    }
+    const ctx = {
+      get: key => key === 'workspaceRegistry'
+        ? { list: () => [{ path: 'C:/ws', sessionIds: ['s1', 'worker-1'] }] }
+        : key === 'sessionPersistence'
+          ? {
+            flush: async () => {},
+            open: async id => ({ inheritedEventCount: 0, read: async () => ({ events: events[id] ?? [] }), close: async () => {} }),
+          }
+          : undefined,
+    }
+    const snapshot = await scanDreamEvidence(ctx, { cursors: {} })
+    assert.equal(snapshot.sessions.length, 1)
+    assert.equal(snapshot.refs.length, 1)
+    assert.equal(snapshot.refs[0].text, '别用那种腔调')
+  })
+
+  test('classifies a correction, a standing preference, or nothing', () => {
+    assert.equal(signalOfText('别用那种腔调'), 'correction')
+    assert.equal(signalOfText('以后都这样'), 'preference')
+    assert.equal(signalOfText('跑一下测试'), 'none')
+  })
 })
 
-test('analyzed no-op completion consumes covered facts and prevents terminal plan mutation', async t => {
-  const f = await fixture(t), { body, plan } = await planned(f)
-  const result = await f.service.execute(body)
-  assert.equal(result.phase, 'completed_empty')
-  assert.equal((await f.service.status()).consumed.length, 10)
-  await assert.rejects(f.service.plan({ ...body, plan }), /immutable/)
-  assert.equal((await f.service.startup()).reason, 'cooldown_empty')
+describe('reply parsing: four fields, a verbatim quote, an actual change', () => {
+  const files = { 'IDENTITY.MD': 'identity', 'RELATIONSHIP.MD': 'relationship', 'DREAM.MD': 'dream', 'DARK.MD': 'dark', 'MISSION.MD': 'mission', 'REDLINE.MD': 'line' }
+  const turnsText = '别用那种腔调'
+  const good = JSON.stringify({ dream: '我梦到他不想我替他道歉。', propose: true, field: 'RELATIONSHIP', quote: '别用那种腔调', rewrite: 'relationship + 不替他道歉', why: '他的原话' })
+
+  test('accepts a proposal for each of the four files', () => {
+    for (const field of ['IDENTITY', 'RELATIONSHIP', 'DREAM', 'DARK']) {
+      const reply = JSON.parse(good)
+      reply.field = field
+      reply.rewrite = `${field} new`
+      const verdict = parseDreamReply(JSON.stringify(reply), { turnsText, files })
+      assert.equal(verdict.kind, 'proposal', field)
+      assert.equal(verdict.file, `${field}.MD`)
+    }
+  })
+
+  test('an empty dream still carries its narrative', () => {
+    const verdict = parseDreamReply(JSON.stringify({ dream: '今晚没梦见什么。', propose: false, reason: '他只是在派活' }), { turnsText, files })
+    assert.deepEqual(verdict, { kind: 'empty', dream: '今晚没梦见什么。', reason: '他只是在派活' })
+  })
+
+  test('refuses MISSION and REDLINE, and a reply with no dream', () => {
+    for (const field of ['MISSION', 'REDLINE']) {
+      const verdict = parseDreamReply(JSON.stringify({ ...JSON.parse(good), field }), { turnsText, files })
+      assert.equal(verdict.kind, 'invalid')
+      assert.match(verdict.reason, /field-forbidden/)
+    }
+    assert.equal(parseDreamReply(JSON.stringify({ propose: false, reason: 'x' }), { turnsText, files }).reason, 'dream-missing')
+  })
+
+  test('refuses a quote he never said, a too-short quote, and a rewrite that changes nothing', () => {
+    const cases = [
+      [{ ...JSON.parse(good), quote: '他说过要更温柔' }, 'quote-mismatch'],
+      [{ ...JSON.parse(good), quote: '好' }, 'quote-too-short'],
+      [{ ...JSON.parse(good), rewrite: files['RELATIONSHIP.MD'] }, 'no-change'],
+      [{ ...JSON.parse(good), rewrite: '   ' }, 'rewrite-missing'],
+    ]
+    for (const [reply, reason] of cases) {
+      const verdict = parseDreamReply(JSON.stringify(reply), { turnsText, files })
+      assert.equal(verdict.kind, 'invalid')
+      assert.equal(verdict.reason, reason)
+    }
+  })
+
+  test('recovers an object wrapped in a fence or in a sentence', () => {
+    assert.equal(parseDreamReply(`\`\`\`json\n${good}\n\`\`\``, { turnsText, files }).kind, 'proposal')
+    assert.equal(parseDreamReply(`结果是：${good} 以上。`, { turnsText, files }).kind, 'proposal')
+    assert.equal(parseDreamReply('我觉得不用改。', { turnsText, files }).reason, 'reply-not-json')
+  })
+
+  test('renders the six files with the two owner files marked read-only', () => {
+    const block = renderPersonaBlock(files)
+    assert.match(block, /MISSION\.MD（只读，不得改写）/)
+    assert.match(block, /REDLINE\.MD（只读，不得改写）/)
+    assert.doesNotMatch(block, /IDENTITY\.MD（只读/)
+  })
+
+  test('renders his words grouped by session with a date', () => {
+    const text = renderTurns({ sessions: [{ sessionId: 's1' }], refs: refs(2) })
+    assert.match(text, /### 会话 s1/)
+    assert.match(text, /2026-12-04 00:00/)
+  })
 })
 
-test('owner staging holds candidate bodies; completion leaves the candidate for human review and never publishes', async t => {
-  let staged = 0
-  const calls = []
-  const f = await fixture(t, { owner: async (name, path) => {
-    calls.push(path)
-    if (path === '/candidates') { staged++; return { candidateId: 'c1', bundleDigest: 'bundle', baselineDigest: null, entry: { content: 'SECRET-OWNER-BODY' } } }
-    return {}
-  } })
-  const { body, plan } = await planned(f, [{ kind: 'skill', skillId: 'test-skill', expectedDigest: null, entry: { content: 'SECRET-OWNER-BODY' } }])
-  const manifest = await readFile(join(f.home, 'evolution', 'dream', subjectId, 'manifest.json'), 'utf8')
-  assert.equal(manifest.includes('SECRET-OWNER-BODY'), false)
-  const result = await f.service.execute(body)
-  // Nothing is validated or published on this path; the run only hands control to the panel.
-  assert.equal(result.phase, 'completed')
-  assert.equal(result.candidates[0].status, 'pending_review')
-  assert.equal(calls.filter(path => path === '/validate' || path === '/publish').length, 0)
-  assert.equal(staged, 1)
-  const [a, b] = await Promise.all([f.service.execute(body), f.service.execute(body)])
-  assert.equal(a.phase, 'completed'); assert.equal(b.phase, 'completed')
-  assert.equal(staged, 1)
-  await assert.rejects(f.service.authorize({ ...body, subjectId, scope: 'skill:stage', skillId: 'test-skill', entryDigest: hash(plan.candidates[0].entry) }), /settled|absent/)
+function serviceFor(homeDir, options = {}) {
+  const calls = { ask: [], stage: [], baseline: 0 }
+  const owner = options.owner ?? (async (name, path, body) => {
+    if (path === '/baseline') { calls.baseline += 1; return { revision: 7, draftDigest: 'd7', files: options.files ?? { 'IDENTITY.MD': 'identity', 'RELATIONSHIP.MD': 'relationship', 'DREAM.MD': 'dream', 'DARK.MD': 'dark', 'MISSION.MD': 'mission', 'REDLINE.MD': 'line' } } }
+    if (path === '/candidates/stage') { calls.stage.push({ name, body }); return { candidateId: 'cand-1' } }
+    throw new Error(`unexpected owner call ${name} ${path}`)
+  })
+  const service = createDreamService({
+    home: homeDir,
+    ctx: { get: () => undefined, webServer: { port: 3082 }, logger: { warn() {} } },
+    env: { DSH_SUBJECT_ID: SUBJECT },
+    now: () => options.now?.() ?? T0,
+    scan: options.scan ?? (async () => known()),
+    owner,
+    ask: async request => {
+      calls.ask.push(request)
+      if (options.ask) return options.ask(request)
+      return { text: JSON.stringify({ dream: '我梦到他不想我替他道歉。', propose: true, field: 'RELATIONSHIP', quote: '别用那种腔调', rewrite: 'relationship + 不替他道歉', why: '他的原话' }), usage: { inputTokens: 11, outputTokens: 7 } }
+    },
+    target: () => options.target === undefined ? { provider: 'p', model: 'm' } : options.target,
+  })
+  return { service, calls }
+}
+
+describe('one dream', () => {
+  test('respects the cooldown without scanning or calling the model', async () => {
+    const root = home()
+    seed(root, state({ lastCompletedAt: at(T0 - 3600000) }))
+    let scanned = false
+    const { service, calls } = serviceFor(root, { scan: async () => { scanned = true; return known() } })
+    const result = await service.checked()
+    assert.deepEqual(result, { skipped: true, reason: 'cooldown' })
+    assert.equal(scanned, false)
+    assert.equal(calls.ask.length, 0)
+  })
+
+  test('dreams once: one call, one staged file, cursors advanced, nothing published', async () => {
+    const root = home()
+    seed(root, state())
+    const { service, calls } = serviceFor(root)
+    const run = await service.run({ trigger: 'automatic' })
+    assert.equal(run.outcome, 'dreamed')
+    assert.equal(calls.ask.length, 1, 'exactly one model call')
+    // The context is persona plus his words: no assistant reply, no tool trace.
+    const prompt = calls.ask[0].messages[0].content[0].text
+    assert.match(prompt, /别用那种腔调/)
+    assert.match(prompt, /MISSION\.MD（只读，不得改写）/)
+    assert.doesNotMatch(prompt, /assistant|tool\/call|pwsh/)
+    assert.equal(calls.stage.length, 1)
+    assert.deepEqual(Object.keys(calls.stage[0].body.files), ['RELATIONSHIP.MD'])
+    assert.equal(calls.stage[0].body.expectedBaseRevision, 7)
+    assert.equal(calls.stage[0].body.subjectId, SUBJECT)
+    assert.ok(calls.stage[0].body.evidenceIds.length > 0)
+    // His own words travel with the proposal: that is what the approval card shows first.
+    assert.equal(calls.stage[0].body.quote, '别用那种腔调')
+    // No "人格：" prefix any more: the panel titles the card with the field instead.
+    assert.doesNotMatch(calls.stage[0].body.summary, /^人格：/)
+    assert.equal(calls.stage[0].body.summary, '他的原话')
+    const journal = JSON.parse(readFileSync(join(root, 'evolution', 'dream', SUBJECT, 'dream.json'), 'utf8'))
+    assert.equal(journal.runs.at(-1).outcome, 'dreamed')
+    assert.equal(journal.runs.at(-1).candidateId, 'cand-1')
+    assert.equal(journal.cursors.s1, 5, 'cursor advanced to the newest message it read')
+    assert.equal(journal.lastCompletedAt, at(T0))
+  })
+
+  test('a no-op is still a dream: narrative kept, short cooldown, no candidate', async () => {
+    const root = home()
+    seed(root, state())
+    const { service, calls } = serviceFor(root, { ask: async () => ({ text: JSON.stringify({ dream: '今晚没梦见什么。', propose: false, reason: '他只是在派活' }) }) })
+    const run = await service.run()
+    assert.equal(run.outcome, 'empty')
+    assert.equal(run.dream, '今晚没梦见什么。')
+    assert.equal(calls.stage.length, 0)
+    const journal = JSON.parse(readFileSync(join(root, 'evolution', 'dream', SUBJECT, 'dream.json'), 'utf8'))
+    assert.equal(journal.lastEmptyAt, at(T0))
+    assert.equal(journal.cursors.s1, 5)
+  })
+
+  test('a failed model call does not advance the cursor, and records why', async () => {
+    const root = home()
+    seed(root, state())
+    const { service, calls } = serviceFor(root, { ask: async () => { throw new Error('connection error') } })
+    const run = await service.run()
+    assert.equal(run.outcome, 'failed')
+    assert.match(run.reason, /model-failed.*connection error/)
+    assert.equal(calls.stage.length, 0)
+    const journal = JSON.parse(readFileSync(join(root, 'evolution', 'dream', SUBJECT, 'dream.json'), 'utf8'))
+    assert.equal(journal.lastFailedAt, at(T0))
+    assert.equal(journal.consecutiveFailures, 1)
+    assert.deepEqual(journal.cursors, {}, 'the same material is retried after the backoff')
+  })
+
+  test('a reply citing words he never said is refused before anything is staged', async () => {
+    const root = home()
+    seed(root, state())
+    const { service, calls } = serviceFor(root, { ask: async () => ({ text: JSON.stringify({ dream: '梦见他夸我温柔。', propose: true, field: 'IDENTITY', quote: '你做得很好', rewrite: 'identity new', why: 'x' }) }) })
+    const run = await service.run()
+    assert.equal(run.outcome, 'failed')
+    assert.match(run.reason, /quote-mismatch/)
+    assert.equal(calls.stage.length, 0)
+  })
+
+  test('skips when the persona is unavailable or no model is routed', async () => {
+    const empty = serviceFor(home(), { owner: async (name, path) => path === '/baseline' ? { revision: null, draftDigest: 'd', files: null } : { candidateId: 'x' } })
+    assert.equal((await empty.service.run()).outcome, 'skipped')
+    assert.equal((await empty.service.run()).reason, 'persona_unavailable')
+    const noModel = serviceFor(home(), { target: null })
+    assert.equal((await noModel.service.run()).reason, 'no_model')
+  })
+
+  test('a manual dream skips the cooldown but still refuses to dream over nothing', async () => {
+    const root = home()
+    seed(root, state({ lastCompletedAt: at(T0 - 60_000) }))
+    const { service, calls } = serviceFor(root)
+    const manual = await service.run({ trigger: 'manual' })
+    assert.equal(manual.outcome, 'dreamed', 'cooldown does not block a requested dream')
+    assert.equal(calls.stage.length, 1)
+    const nothing = await serviceFor(home(), { scan: async () => ({ sessions: [], refs: [] }) }).service.run({ trigger: 'manual' })
+    assert.deepEqual(nothing, { skipped: true, reason: 'insufficient_evidence' })
+  })
+
+  test('the same candidate asked twice gets one request id', async () => {
+    const root = home()
+    seed(root, state())
+    const { service, calls } = serviceFor(root)
+    await service.run()
+    await service.run()
+    assert.equal(calls.stage[0].body.requestId, calls.stage[1].body.requestId)
+  })
+
+  test('status exposes the gate, the runs and the prompt source', async () => {
+    const root = home()
+    seed(root, state())
+    const { service } = serviceFor(root)
+    await service.run()
+    const status = await service.status()
+    assert.equal(status.gate.reason.startsWith('dreamed:'), true)
+    assert.equal(status.runs.length, 1)
+    assert.equal(status.prompt.source, 'default')
+    assert.equal(status.config.cooldownHours, 12)
+  })
+
+  test('config only accepts known keys and sane values', async () => {
+    const { service } = serviceFor(home())
+    await assert.rejects(() => service.config({ nope: 1 }), /Unknown dream setting/)
+    await assert.rejects(() => service.config({ cooldownHours: 0 }), /Invalid dream setting/)
+    const saved = await service.config({ cooldownHours: 3 })
+    assert.equal(saved.config.cooldownHours, 3)
+  })
+
+  test('the journal is written atomically and defaults are filled on read', async () => {
+    const root = home()
+    const dir = seed(root, { version: 1, runs: [] })
+    const journal = new DreamJournal(root, SUBJECT)
+    const read = await journal.read()
+    assert.equal(read.config.cooldownHours, 12)
+    await journal.update(current => { current.lastCheck = { at: at(T0), eligible: false, reason: 'cooldown' } })
+    assert.equal(JSON.parse(readFileSync(join(dir, 'dream.json'), 'utf8')).lastCheck.reason, 'cooldown')
+  })
 })
 
-test('staging binds the request id through the owner and sends the baseline as a POST body', async t => {
-  const calls = []
-  const f = await fixture(t, { owner: async (name, path, body) => {
-    calls.push({ name, path, body })
-    if (path === '/candidates') return { candidateId: 'c1', skillId: 'test-skill', bundleDigest: 'bundle', baselineDigest: null }
-    if (path === '/baseline') return { revision: 2, digest: 'persona-digest' }
-    return []
-  } })
-  const { request } = await planned(f, [{ kind: 'skill', skillId: 'test-skill', expectedDigest: null, entry: { content: 'instructions' } }])
-  // The owner re-authorizes with the same request id, so it cannot stage into a different run.
-  assert.equal(calls.find(call => call.path === '/candidates').body.requestId, request.id)
-  const baseline = await f.service.baseline({ requestId: request.id, sessionId: request.agentSessionId })
-  assert.deepEqual(baseline.persona, { revision: 2, digest: 'persona-digest' })
-  // An empty object body keeps the Laputa call a POST; no body would be sent as GET.
-  assert.deepEqual(calls.find(call => call.name === 'laputa' && call.path === '/baseline').body, {})
+describe('the prompt is the owner\'s', () => {
+  test('the built-in default keeps the three placeholders and the restraint rules', () => {
+    assert.deepEqual(missingDreamPlaceholders(DEFAULT_DREAM_PROMPT), [])
+    assert.match(DEFAULT_DREAM_PROMPT, /宁可不改/)
+    assert.match(DEFAULT_DREAM_PROMPT, /他亲口说的话是唯一依据/)
+    assert.match(DREAM_SCHEMA, /propose/)
+  })
+
+  test('renders every occurrence of every placeholder', () => {
+    assert.equal(renderDreamPrompt('{{persona}}|{{turns}}|{{schema}}', { persona: 'P', turns: 'T', schema: 'S' }), 'P|T|S')
+  })
+
+  test('stores, reloads, versions, restores and refuses a prompt that lost a placeholder', () => {
+    const dir = home()
+    assert.equal(loadDreamPrompt(dir).source, 'default')
+    assert.throws(() => saveDreamPrompt(dir, '没有占位符'), /缺少占位符/)
+    saveDreamPrompt(dir, '规则 {{persona}} {{turns}} {{schema}}')
+    assert.equal(loadDreamPrompt(dir).source, 'custom')
+    assert.equal(loadDreamPrompt(dir).versions.length, 1)
+    const digest = loadDreamPrompt(dir).versions[0].digest
+    assert.match(readDreamPromptVersion(dir, digest), /规则/)
+    restoreDreamPrompt(dir)
+    assert.equal(loadDreamPrompt(dir).source, 'default')
+    assert.equal(listDreamPromptVersions(dir).length, 1, 'restoring keeps the archive')
+  })
+
+  test('the dream uses the custom prompt and the settings page can load a version back', async () => {
+    const root = home()
+    const dir = seed(root, state())
+    saveDreamPrompt(dir, 'CUSTOM {{persona}} {{turns}} {{schema}}')
+    const { service, calls } = serviceFor(root)
+    await service.run()
+    assert.match(calls.ask[0].messages[0].content[0].text, /^CUSTOM/)
+    const info = await service.promptInfo()
+    assert.equal(info.source, 'custom')
+    assert.ok(await service.readPromptVersion(info.versions[0].digest))
+    assert.equal(await service.readPromptVersion('000000000000'), null)
+  })
 })
 
-test('a skill publication recorded by the owner panel shows up on the run without touching the journal', async t => {
-  const f = await fixture(t, { owner: async (name, path, body) => {
-    if (path === '/candidates') return { candidateId: 'c1', skillId: 'test-skill', bundleDigest: 'bundle', baselineDigest: null }
-    if (path === '/status' && body?.idempotencyKey === undefined) return []
-    return {}
-  } })
-  const { body } = await planned(f, [{ kind: 'skill', skillId: 'test-skill', expectedDigest: null, entry: { content: 'instructions' } }])
-  await f.service.execute(body)
-  const before = await f.service.status()
-  assert.equal(before.runs[0].candidates[0].status, 'pending_review')
-  assert.equal(before.runs[0].candidates[0].publication, undefined)
-  // The human approved it in the panel: the owner now reports it live.
-  const live = await fixture(t, { owner: async (name, path) => path === '/status' ? [{ skillId: 'test-skill', bundleDigest: 'bundle', publicationId: 'pub1', version: 1, decisionDigest: 'd1' }] : { candidateId: 'c1', skillId: 'test-skill', bundleDigest: 'bundle', baselineDigest: null } })
-  const published = await planned(live, [{ kind: 'skill', skillId: 'test-skill', expectedDigest: null, entry: { content: 'instructions' } }])
-  await live.service.execute(published.body)
-  const after = await live.service.status()
-  assert.equal(after.runs[0].candidates[0].status, 'published')
-  assert.deepEqual(after.runs[0].candidates[0].publication, { publicationId: 'pub1', version: 1, decisionDigest: 'd1' })
-})
-
-test('exact skill entry digest and staged owner candidate bind authorization; journal excludes arbitrary model fields', async t => {
-  const f = await fixture(t, { owner: async () => ({ candidateId: 'c1', bundleDigest: 'bundle', entry: { content: 'OWNER-SECRET' } }) })
-  const { body, plan } = await planned(f, [{ kind: 'skill', skillId: 'test-skill', expectedDigest: null, entry: { content: 'OWNER-SECRET' }, arbitrary: 'ARBITRARY-SECRET' }])
-  const state = await f.service.status(), entryDigest = state.runs[0].plan.candidates[0].entryDigest
-  const skillAuth = { ...body, scope: 'skill:stage', skillId: 'test-skill', entryDigest, expectedDigest: null, evidenceRefs: state.requests[0].snapshot.refs }
-  assert.equal((await f.service.authorize(skillAuth)).authorized, true)
-  await assert.rejects(f.service.authorize({ ...skillAuth, expectedDigest: 'f'.repeat(64) }), /Exact skill/)
-  await assert.rejects(f.service.authorize({ ...skillAuth, evidenceRefs: [{ ...skillAuth.evidenceRefs[0], digest: 'forged' }, ...skillAuth.evidenceRefs.slice(1)] }), /provenance/)
-  await assert.rejects(f.service.authorize({ ...skillAuth, evidenceRefs: skillAuth.evidenceRefs.map(ref => ({ ...ref, workspace: '/forged' })) }), /provenance/)
-  await assert.rejects(f.service.authorize({ ...body, scope: 'skill:stage', skillId: 'test-skill', entryDigest: 'forged' }), /Exact skill/)
-  await assert.rejects(f.service.authorize({ ...skillAuth, scope: 'skill:publish', candidateId: 'other', bundleDigest: 'bundle' }), /human in the owner panel/)
-  const manifest = await readFile(join(f.home, 'evolution', 'dream', subjectId, 'manifest.json'), 'utf8')
-  assert.equal(manifest.includes('OWNER-SECRET'), false); assert.equal(manifest.includes('ARBITRARY-SECRET'), false)
-  assert.ok(plan.candidates.length)
-})
-
-test('persona and skill candidates both settle into review without any owner publication call', async t => {
-  const f = await fixture(t, { owner: async (name, path) => path.includes('candidates') ? { candidateId: `${name}-candidate`, bundleDigest: 'bundle', baselineDigest: null } : [] })
-  const request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
-  await f.service.claim(body); const evidence = await f.service.evidence(body)
-  const refs = evidence.sessions.flatMap(s => s.facts.map(fact => fact.ref.id))
-  await f.service.plan({ ...body, plan: { factCards: evidence.sessions.map(s => ({ sessionId: s.sessionId, refs: s.facts.map(f => f.ref.id) })), coverage: refs, candidates: [
-    { kind: 'persona', summary: 'Source-grounded insight', files: { 'SOUL.md': 'insight' }, expectedBaseRevision: 0, expectedDraftDigest: 'digest', refs: refs.slice(0, 2) },
-    { kind: 'skill', skillId: 'skill', entry: { content: 'instructions' }, expectedDigest: null, refs: refs.slice(2) },
-  ] } })
-  const personaAuth = { ...body, subjectId, scope: 'persona:stage', filesDigest: hash({ 'SOUL.md': 'insight' }), expectedBaseRevision: 0, expectedDraftDigest: 'digest', summary: 'Source-grounded insight', evidenceIds: refs.slice(0, 2) }
-  assert.equal((await f.service.authorize(personaAuth)).authorized, true)
-  await assert.rejects(f.service.authorize({ ...personaAuth, expectedDraftDigest: 'other' }), /Exact persona/)
-  const result = await f.service.execute(body)
-  assert.equal(result.phase, 'completed')
-  assert.deepEqual(result.candidates.map(candidate => candidate.status), ['pending_review', 'pending_review'])
-  const status = await f.service.status()
-  assert.equal(status.consumed.length, refs.length)
-  assert.ok(status.lastCompletedAt)
-})
-
-test('a plan that cites an unknown ref names the card, the ref and the id shape', async t => {
-  const f = await fixture(t), request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
-  await f.service.claim(body)
-  const evidence = await f.service.evidence(body), card = evidence.sessions[0]
-  await assert.rejects(f.service.plan({ ...body, plan: { factCards: [{ sessionId: card.sessionId, refs: ['event:deadbeef'] }], coverage: ['event:deadbeef'], candidates: [] } }),
-    /Fact card #0: "event:deadbeef" is not a ref id.*64 hex/)
-})
-
-test('a card whose refs come from another session is attributed to those refs, not refused', async t => {
-  const f = await fixture(t), request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
-  await f.service.claim(body)
-  const [first, second] = (await f.service.evidence(body)).sessions
-  const foreign = second.facts[0].ref.id
-  const deferred = (await f.service.evidence(body)).sessions
-    .filter(session => session.sessionId !== second.sessionId)
-    .map(session => ({ sessionId: session.sessionId, reason: 'not relevant here' }))
-  const planned = await f.service.plan({ ...body, plan: { factCards: [{ sessionId: first.sessionId, refs: [foreign] }], coverage: [foreign], candidates: [], deferred } })
-  // The snapshot already knows the owner: the declared session is corrected and the plan is accepted.
-  assert.equal(planned.plan.factCards[0].sessionId, second.sessionId)
-  assert.ok(planned.planRepairs >= 1)
-})
-
-test('short refs resolve without inlining digests: #seq in a card, s<index>#<seq> in coverage', async t => {
-  const f = await fixture(t), request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
-  await f.service.claim(body)
-  const [first, second] = (await f.service.evidence(body)).sessions
-  const one = first.facts[0], two = second.facts[0]
-  const planned = await f.service.plan({ ...body, plan: {
-    factCards: [{ sessionId: first.sessionId, refs: [`#${one.ref.seq}`] }, { refs: [`s2#${two.ref.seq}`] }],
-    coverage: [`s1#${one.ref.seq}`, `s2#${two.ref.seq}`],
-    candidates: [],
-    deferred: (await f.service.evidence(body)).sessions.slice(2).map(session => ({ sessionId: session.sessionId, reason: 'out of scope for this check' })),
-  } })
-  assert.deepEqual(planned.plan.factCards.map(card => card.sessionId), [first.sessionId, second.sessionId])
-  assert.deepEqual(planned.plan.coverage, [one.ref.id, two.ref.id])
-})
-
-test('a card that genuinely mixes two sessions is refused and names both', async t => {
-  const f = await fixture(t), request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
-  await f.service.claim(body)
-  const [first, second] = (await f.service.evidence(body)).sessions
-  await assert.rejects(f.service.plan({ ...body, plan: {
-    factCards: [{ sessionId: first.sessionId, refs: [first.facts[0].ref.id, second.facts[0].ref.id] }],
-    coverage: [first.facts[0].ref.id, second.facts[0].ref.id], candidates: [],
-  } }), new RegExp(`mixes refs from ${first.sessionId} and ${second.sessionId}`))
-})
-
-test('a candidate without refs is refused by index and told what to cite', async t => {
-  const f = await fixture(t), request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
-  await f.service.claim(body)
-  const evidence = await f.service.evidence(body)
-  const factCards = evidence.sessions.map(source => ({ sessionId: source.sessionId, refs: source.facts.map(fact => fact.ref.id) }))
-  const coverage = factCards.flatMap(card => card.refs)
-  await assert.rejects(f.service.plan({ ...body, plan: { factCards, coverage, candidates: [{ kind: 'skill', skillId: 'test-skill', expectedDigest: null, entry: { content: 'instructions' } }] } }),
-    /Candidate #0 \(skill:test-skill\) has no refs array.*covered ids/)
-})
-
-test('a ref written as event:<seq>:<digest> is repaired to the frozen id and counted', async t => {
-  const f = await fixture(t), request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
-  await f.service.claim(body)
-  const evidence = await f.service.evidence(body)
-  const target = evidence.sessions[0].facts[0].ref, malformed = `event:${target.seq}:${target.digest}`
-  const factCards = evidence.sessions.map(source => ({ sessionId: source.sessionId, refs: source.facts.map(fact => fact.ref.id === target.id ? malformed : fact.ref.id) }))
-  const coverage = factCards.flatMap(card => card.refs).map(id => id === malformed ? target.id : id)
-  const run = await f.service.plan({ ...body, plan: { factCards, coverage, candidates: [] } })
-  // The sequence number is a listing artifact: the digest alone is the identity.
-  assert.equal(run.planRepairs, 1)
-  assert.deepEqual(run.plan.factCards.flatMap(card => card.refs).filter(id => id === malformed), [])
-  assert.equal(run.plan.coverage.includes(target.id), true)
-})
-
-test('an empty plan settles the run without execute and frees the gate', async t => {
-  const f = await fixture(t), { body } = await planned(f)
-  const settled = (await f.service.status()).runs[0]
-  assert.equal(settled.phase, 'completed_empty')
-  assert.ok(settled.completedAt)
-  assert.equal((await f.service.status()).consumed.length, 10)
-  // execute stays idempotent for a settled run instead of staging anything.
-  assert.equal((await f.service.execute(body)).phase, 'completed_empty')
-  await assert.rejects(f.service.plan({ ...body, plan: { factCards: [{ sessionId: 'session-0', refs: ['event:x'] }], coverage: ['event:x'], candidates: [] } }), /immutable/)
-  assert.equal((await f.service.startup()).reason, 'cooldown_empty')
-})
-
-test('a request whose run already finished is recorded as completed, not timed out', async t => {
-  const f = await fixture(t, { owner: async (name, path) => path === '/candidates' ? { candidateId: 'c1', skillId: 'test-skill', bundleDigest: 'bundle', baselineDigest: null } : {} })
-  const { body } = await planned(f, [{ kind: 'skill', skillId: 'test-skill', expectedDigest: null, entry: { content: 'instructions' } }])
-  await f.service.execute(body)
-  const deadline = Date.parse((await f.service.status()).requests[0].deadlineAt)
-  const later = createDreamService({ home: f.home, ctx: f.ctx, env: { DSH_SUBJECT_ID: subjectId }, now: () => deadline + 3600000,
-    fetchImpl: async () => ({ ok: true, json: async () => ({ subjectId }) }), owner: async () => [],
-    launch: async () => ({ sessionId: 'dream-run-2' }), abandon: async id => { f.abandoned.push(id) } })
-  assert.deepEqual((await later.maintain()).timedOut, [])
-  const settled = await later.status()
-  assert.equal(settled.requests[0].status, 'completed')
-  assert.equal(settled.requests[0].lastError, undefined)
-  assert.deepEqual(f.abandoned, [])
-})
-
-test('manifest serializes concurrent writes and survives reopening', async t => {
-  const home = await mkdtemp(join(tmpdir(), 'dream-journal-')); t.after(() => rm(home, { recursive: true, force: true }))
-  const a = new DreamJournal(home, subjectId), b = new DreamJournal(home, subjectId)
-  await Promise.all(Array.from({ length: 8 }, (_, i) => (i % 2 ? a : b).update(state => { state.count = (state.count ?? 0) + 1; return null })))
-  assert.equal((await new DreamJournal(home, subjectId).read()).count, 8)
-})
-
-test('the schedule runs one checked pass per real persistence identity', async t => {
-  let callback, checks = 0, cleanup
-  const persistence = { identity: Symbol() }, appReady = { onReady: fn => { callback = fn; return () => {} } }
-  const ctx = { get: name => name === 'appReady' ? appReady : name === 'sessionPersistence' ? persistence : undefined,
-    effect: dispose => { cleanup = dispose() } }
-  // One tick must settle stale runs and check eligibility together, so a failed check is journaled once by the service.
-  const dream = { checked: async () => { checks++ } }
-  startDreamSchedule(ctx, dream)
-  assert.equal(checks, 0)
-  callback()
-  await Promise.resolve(); await Promise.resolve(); await Promise.resolve()
-  assert.equal(checks, 1)
-  // A plugin reload on the same runtime must not arm a second timer.
-  startDreamSchedule(ctx, dream); callback()
-  await Promise.resolve(); await Promise.resolve()
-  assert.equal(checks, 1)
-  cleanup?.()
-})
-
-test('a plan may not target an installed skill name, so a human never approves an unpublishable candidate', async t => {
-  const f = await fixture(t)
-  await mkdir(join(f.home, 'skills', 'diva-owned'), { recursive: true })
-  await writeFile(join(f.home, 'skills', 'diva-owned', 'SKILL.md'), '---\nname: diva-owned\ndescription: hand written\n---\n')
-  const request = await f.service.startup(), body = { requestId: request.id, sessionId: request.agentSessionId }
-  await f.service.claim(body)
-  const evidence = await f.service.evidence(body)
-  const factCards = evidence.sessions.map(source => ({ sessionId: source.sessionId, refs: source.facts.map(fact => fact.ref.id) }))
-  const coverage = factCards.flatMap(card => card.refs)
-  await assert.rejects(f.service.plan({ ...body, plan: { factCards, coverage, candidates: [{ kind: 'skill', skillId: 'diva-owned', entry: { content: '# mine' }, expectedDigest: null, refs: coverage.slice(0, 2) }] } }),
-    /targets a user-owned skill/)
-  const baseline = await f.service.baseline(body)
-  assert.deepEqual(baseline.catalog.map(skill => skill.id), ['diva-owned'])
-})
-
-test('a settled run records how much material it had, how much it read and what it settled as', async t => {
-  const f = await fixture(t)
-  await planned(f)
-  const run = (await f.service.status()).runs[0]
-  assert.equal(run.metrics.outcome, 'completed_empty')
-  assert.equal(run.metrics.sessions, 5)
-  assert.equal(run.metrics.refs, 10)
-  assert.ok(run.metrics.steps >= 1)
-  assert.equal(run.metrics.tokens, undefined, 'no session log means no token claim')
-})
-
-test('a Dream Session that reports an error settles its request at once', async t => {
-  const f = await fixture(t)
-  const request = await f.service.startup()
-  await f.service.claim({ requestId: request.id, sessionId: request.agentSessionId })
-  await f.service.failSession(request.agentSessionId, 'provider exploded')
-  const status = await f.service.status()
-  assert.equal(status.requests[0].status, 'failed')
-  assert.equal(status.runs[0].phase, 'blocked')
-  assert.ok(status.lastFailedAt)
-  assert.deepEqual(f.abandoned, [request.id])
-  assert.equal(status.runs[0].metrics.outcome, 'blocked')
-})
-
-test('an accepted plan that never gets execute stops holding the slot after the grace', async t => {
-  let clock = Date.now()
-  const f = await fixture(t, { now: () => clock, owner: async (name, path) => path === '/candidates' ? { candidateId: 'c1', bundleDigest: 'bundle', baselineDigest: null } : {} })
-  const request = await f.service.request({ mode: 'manual', sessionId: 'session-0' })
-  const body = { requestId: request.id, sessionId: request.agentSessionId }
-  await f.service.claim(body)
-  const evidence = await f.service.evidence(body)
-  const factCards = evidence.sessions.map(source => ({ sessionId: source.sessionId, refs: source.facts.map(fact => fact.ref.id) }))
-  const coverage = factCards.flatMap(card => card.refs)
-  await f.service.plan({ ...body, plan: { factCards, coverage, candidates: [{ kind: 'skill', skillId: 'test-skill', entry: { content: 'instructions' }, expectedDigest: null, refs: coverage.slice(0, 2) }] }, readRefs: 4, steps: 9 })
-  const staging = (await f.service.status()).runs[0]
-  assert.equal(staging.refsRead, 4)
-  assert.equal(staging.steps, 9)
-  clock += 6 * 60 * 1000
-  const outcome = await f.service.maintain()
-  assert.deepEqual(outcome.settled.map(entry => entry.reason), ['planned_no_execute'])
-  const settledRun = (await f.service.status()).runs[0]
-  assert.equal((await f.service.status()).requests[0].status, 'completed_no_execute')
-  assert.equal(settledRun.phase, 'planned_no_execute')
-  assert.equal(settledRun.metrics.outcome, 'planned_no_execute')
+test('the dream module has exactly one Laputa write route and never publishes', () => {
+  // A guard on the source, not on behaviour: the chain stages candidates and stops there.
+  // Paths resolve from this file so the case passes from any working directory.
+  const read = name => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8')
+  const source = read('dream.mjs') + read('dream-prompt.mjs')
+  const laputaRoutes = [...source.matchAll(/['"](\/[a-z/]+)['"]/g)].map(match => match[1])
+    .filter(route => route === '/baseline' || route === '/candidates/stage' || route === '/candidate/decide' || route === '/file')
+  assert.deepEqual([...new Set(laputaRoutes)].sort(), ['/baseline', '/candidates/stage'])
+  assert.doesNotMatch(source, /publishCandidate|decideAndPublish|\/candidate\/decide/)
 })

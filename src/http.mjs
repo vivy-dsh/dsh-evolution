@@ -12,9 +12,12 @@ import {
   latestActivity,
   listEntries,
   listSessions,
+  readArchive,
   readBenchmark,
   readHarnessState,
   readJsonlTail,
+  readLiveSkills,
+  readRefinements,
   readReviews,
   readSession,
   resolveHarnessPaths,
@@ -55,6 +58,13 @@ const RECORD_STATUS = {
   EVOLUTION_OWNER_REF_REQUIRED: 422,
   EVOLUTION_OWNER_API_REQUIRED: 409,
   EVOLUTION_OWNER_FAILED: 502,
+  DREAM_SETTING: 422,
+  DREAM_PROMPT_EMPTY: 422,
+  DREAM_PROMPT_TOO_LARGE: 422,
+  DREAM_PROMPT_PLACEHOLDER_MISSING: 422,
+  DREAM_EVIDENCE_UNAVAILABLE: 503,
+  DREAM_NO_LLM: 503,
+  DREAM_UNAVAILABLE: 503,
   EVOLUTION_ROLLBACK_TARGET_INVALID: 422,
   EVOLUTION_SOURCE_NOT_ALLOWED: 422,
   EVOLUTION_DERIVED_INSUFFICIENT: 422,
@@ -210,9 +220,9 @@ async function overviewSnapshot(paths, recordStore) {
 /**
  * Register the evolution management API.
  * @param {import('@deepseek-ai/cordis').Context} ctx
- * @param {{ dshHome: string, store: object, publishOwner?: object }} options the store handle is lazy: nothing opens until a route needs it
+ * @param {{ dshHome: string, store: object, publishOwner?: object, dream?: object }} options the store handle is lazy: nothing opens until a route needs it
  */
-export function registerEvolutionHttp(ctx, { dshHome, store, publishOwner, dream, daydream }) {
+export function registerEvolutionHttp(ctx, { dshHome, store, publishOwner, dream }) {
   return ctx.webServer.register({
     kind: 'prefix',
     path: prefix,
@@ -241,30 +251,37 @@ export function registerEvolutionHttp(ctx, { dshHome, store, publishOwner, dream
       try {
         const paths = () => resolveHarnessPaths(ctx, dshHome)
 
-        if (dream && route === '/dream' && req.method === 'GET') return send(res, 200, await dream.status())
-        if (daydream && route === '/daydream' && req.method === 'GET') return send(res, 200, await daydream.status())
-        // One read over three owners. Writes stay on each owner's own route, digest and confirm included.
+        // The daydream page is read-only now: the harness journals, the owner's live skills and the
+        // retired window engine's archive.
+        if (route === '/daydream' && req.method === 'GET') {
+          const current = paths()
+          const reviews = await readReviews(current.harnessRoot, 50)
+          const last = reviews.at(-1)
+          const gate = reviews.length
+            ? {
+              lastVerdict: last?.outcome ?? null,
+              lastAt: last?.timestamp ?? null,
+              lastReason: last?.rationale ?? '',
+              reviews: reviews.length,
+            }
+            : { lastVerdict: null }
+          const [refinements, live, archive] = await Promise.all([
+            readRefinements(current.harnessRoot),
+            readLiveSkills(current.harnessRoot),
+            readArchive(current.harnessRoot, dshHome),
+          ])
+          return send(res, 200, { ok: true, gate, refinements, live, archive })
+        }
+
+        // One owner: skill candidates. Personas are approved in the 人格 panel and memory pins in the
+        // 记忆卡片 panel, so this board never reaches across domains.
         if (route === '/approvals' && req.method === 'GET') {
-          const scope = String(query.get('scope') ?? 'global')
-          const sessionId = scope.startsWith('session:') ? scope.slice('session:'.length) : undefined
-          if (scope !== 'global' && !sessionId) return fail(400, 'INVALID_SCOPE', '未知的审批范围', '使用 scope=global 或 scope=session:<id>')
           try {
-            return send(res, 200, await collectApprovals({ sessionId, call: (name, path, body) => callComponent({ home: dshHome, name, path, body }) }))
+            return send(res, 200, await collectApprovals({ call: (name, path, body) => callComponent({ home: dshHome, name, path, body }) }))
           } catch (error) {
             // Even a total failure answers with a shape the panel can render.
-            return send(res, 200, { ok: true, scope, partial: true, failed: ['harness', 'laputa', 'memory'], total: 0, globalTotal: 0, items: [], error: String(error?.message ?? error) })
+            return send(res, 200, { ok: true, partial: true, failed: ['harness'], total: 0, items: [], error: String(error?.message ?? error) })
           }
-        }
-        if (daydream && route === '/daydream/config' && req.method === 'POST') {
-          if (!requireJson(req, fail)) return
-          const body = await readBody(req)
-          return send(res, 200, await daydream.config(body.patch ?? body))
-        }
-        if (dream && ['/dream/config', '/dream/requests', '/dream/refine'].includes(route) && req.method === 'POST') {
-          if (!requireJson(req, fail)) return
-          const body = await readBody(req)
-          // Browser callers can request manual refinement only; automatic admission is startup-owned.
-          return send(res, 200, route === '/dream/config' ? await dream.config(body.patch ?? body) : await dream.request({ ...body, mode: 'manual' }))
         }
 
         if (route === '/status' && req.method === 'GET') {
@@ -470,6 +487,48 @@ export function registerEvolutionHttp(ctx, { dshHome, store, publishOwner, dream
         if (route === '/rollback-knowledge' && req.method === 'POST') {
           if (!requireJson(req, fail)) return
           return send(res, 200, { ok: true, ...(await store.rollbackKnowledge(toCamel(await readBody(req)), publishOwner)) })
+        }
+
+        // AutoDream v2: one dream is one tool-less completion over what the owner said. The panel
+        // reads the journal here, asks for one dream now, edits the prompt. Nothing on this page
+        // can approve a proposal — that stays on Laputa's own route.
+        if (route === '/dream' && req.method === 'GET') {
+          if (!dream) return fail(503, 'DREAM_UNAVAILABLE', '做梦链未加载', '重启面板后重试')
+          return send(res, 200, { ok: true, ...(await dream.status()) })
+        }
+
+        if (route === '/dream/run' && req.method === 'POST') {
+          if (!dream) return fail(503, 'DREAM_UNAVAILABLE', '做梦链未加载', '重启面板后重试')
+          if (!requireJson(req, fail)) return
+          await readBody(req)
+          const result = await dream.run({ trigger: 'manual' })
+          return send(res, 200, { ok: !result?.skipped, ...result })
+        }
+
+        if (route === '/dream/config' && req.method === 'POST') {
+          if (!dream) return fail(503, 'DREAM_UNAVAILABLE', '做梦链未加载', '重启面板后重试')
+          if (!requireJson(req, fail)) return
+          const body = await readBody(req)
+          return send(res, 200, await dream.config(body ?? {}))
+        }
+
+        if (route === '/dream/prompt' && req.method === 'GET') {
+          if (!dream) return fail(503, 'DREAM_UNAVAILABLE', '做梦链未加载', '重启面板后重试')
+          const version = query.get('version')
+          if (version) {
+            const text = await dream.readPromptVersion(version)
+            if (text === null) return fail(404, 'DREAM_VERSION_NOT_FOUND', '没有这个历史版本', '刷新版本列表后重试')
+            return send(res, 200, { ok: true, text, digest: version })
+          }
+          return send(res, 200, { ok: true, ...(await dream.promptInfo()) })
+        }
+
+        if (route === '/dream/prompt' && req.method === 'POST') {
+          if (!dream) return fail(503, 'DREAM_UNAVAILABLE', '做梦链未加载', '重启面板后重试')
+          if (!requireJson(req, fail)) return
+          const body = await readBody(req)
+          if (body.restore === true) return send(res, 200, await dream.restorePrompt())
+          return send(res, 200, { ok: true, ...(await dream.savePrompt(typeof body.text === 'string' ? body.text : '')) })
         }
 
         return fail(404, 'NOT_FOUND', `未知接口 ${route}`)

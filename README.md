@@ -208,10 +208,17 @@ candidates in Laputa's candidate directory (shown in **人格 → 提案**). The
 state says so explicitly; wiring the owners into the record store is a separate
 design change, not a panel bug.
 
-The **审批** page reads `GET /dsh-continual-harness/api/pending` (pending and
-decided candidates with rendered bundles) and posts `/decide` and `/rollback`.
-Each request is loopback-only, same-origin, session-guarded and carries the
-reviewed bundle digest, so the panel cannot approve content it did not show.
+The **审批** page approves skill candidates and nothing else. It reads
+`GET /dsh-evolution/api/approvals` (which folds `GET /dsh-continual-harness/api/pending`)
+and posts `/panel/decide` and `/panel/rollback` on the harness owner. Each request is
+loopback-only, same-origin, session-guarded and carries the reviewed bundle digest, so
+the panel cannot approve content it did not show.
+
+Each candidate kind is approved by its own owner, in that owner's panel: persona
+proposals in **人格 → 人格进化提案**, memory pins in **记忆卡片**. The evolution panel
+therefore talks to one owner, and a failed read of that owner is reported as partial
+instead of being drawn as an empty queue. There is no conversation-side approval tab;
+the board lives only here.
 
 ## Boundaries
 

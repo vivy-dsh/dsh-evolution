@@ -46,7 +46,10 @@ async function fixture(t, options = {}) {
   }
   const staged = []
   const calls = []
-  const ctx = { webServer: { port: 9999 }, llm: { stream: async function* () {} }, on: () => () => {}, effect: fn => fn(), logger: { warn() {}, debug() {} } }
+  // The service must reach the model through `ctx.get('llm')`; a bare `llm` would only exist in tests.
+  // An explicit `llm: undefined` means "no model service at all", so it must not fall back to a stub.
+  const llm = Object.hasOwn(options, 'llm') ? options.llm : { stream: async function* () {} }
+  const ctx = { webServer: { port: 9999 }, llm, get: name => (name === 'llm' ? llm : undefined), on: () => () => {}, effect: fn => fn(), logger: { warn() {}, debug() {} } }
   const service = createDaydreamService({
     home, ctx, env: { DSH_SUBJECT_ID: subjectId }, now: options.now ?? (() => Date.now()),
     owner: async (name, path, body) => {
@@ -54,10 +57,12 @@ async function fixture(t, options = {}) {
       if (path === '/candidates') { staged.push(body); return { candidateId: `cand-${staged.length}` } }
       return {}
     },
-    ask: async request => {
-      calls.push(request)
-      return options.answer ? options.answer(request, calls.length) : answer({ shouldChange: false, reason: 'nothing to keep' })
-    },
+    ...(options.ask === false ? {} : {
+      ask: async request => {
+        calls.push(request)
+        return options.answer ? options.answer(request, calls.length) : answer({ shouldChange: false, reason: 'nothing to keep' })
+      },
+    }),
     catalog: async () => options.catalog ?? [
       { id: 'diva-owned', owner: 'harness', description: 'ours' },
       { id: 'hand-written', owner: 'user', description: 'mine' },
@@ -205,4 +210,87 @@ test('the schedule waits for signal, lets recap run first, and cancels when the 
   t.mock.timers.tick(30_000)
   await flush()
   assert.equal(runs.length, 1, 'the pending window was cancelled')
+})
+
+test('the real model path reads the llm service from the context, and a missing one is a named error', async t => {
+  const streamOf = text => ({
+    stream: async function* () {
+      yield { type: 'text-delta', text }
+      yield { type: 'block-end', block: { type: 'text', text } }
+      yield { type: 'usage', usage: { inputTokens: 7, outputTokens: 3 } }
+      yield { type: 'finish', reason: { kind: 'completed' } }
+    },
+  })
+  // No ask stub: this is the production path, where a bare `llm` used to throw ReferenceError.
+  const f = await fixture(t, { ask: false, llm: streamOf(JSON.stringify({ shouldChange: false, reason: 'nothing to keep' })) })
+  const window = await f.service.runWindow(session(), {})
+  assert.equal(window.verdict, 'noop')
+  assert.equal(window.calls, 1)
+  assert.equal(window.usage.input, 7)
+
+  // The service can be absent (console still starts): the failure must name the cause, not be a ReferenceError.
+  const bare = await fixture(t, { ask: false, llm: undefined })
+  await assert.rejects(bare.service.runWindow(session(), {}), error => error?.code === 'DAYDREAM_NO_LLM')
+})
+
+test('a window that throws is recorded as failed, with the reason the panel will show', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const log = events()
+  const listeners = []
+  const recorded = []
+  const ctx = {
+    webServer: { port: 9999 },
+    on: (type, listener) => { listeners.push([type, listener]); return () => {} },
+    effect: fn => fn(),
+    logger: { warn() {}, debug() {} },
+  }
+  const service = {
+    runWindow: async () => { throw new Error('daydream: model call failed: no adapter') },
+    record: async (sessionId, window, counters) => { recorded.push({ sessionId, window, counters }) },
+  }
+  startDaydreamSchedule(ctx, service)
+  const [, listener] = listeners.find(([type]) => type === 'session/event')
+  const emit = event => listener(session(log), event)
+  const flush = async () => { for (let index = 0; index < 16; index += 1) await Promise.resolve() }
+  emit({ type: 'turn/end', data: { turn: 1 } })
+  t.mock.timers.tick(91_000)
+  for (let index = 0; index < 10; index += 1) emit({ type: 'tool/call', data: { name: 'bash' } })
+  emit({ type: 'turn/end', data: { turn: 2 } })
+  t.mock.timers.tick(20_000)
+  await flush()
+  assert.equal(recorded.length, 1, 'a failed window reaches the journal instead of vanishing into a log line')
+  assert.equal(recorded[0].window.verdict, 'failed')
+  assert.match(recorded[0].window.reason, /model call failed/)
+  assert.equal(recorded[0].sessionId, 'session-host')
+})
+
+test('three user turns below ten tool calls still open a window', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const log = events()
+  const listeners = []
+  const runs = []
+  const ctx = {
+    webServer: { port: 9999 },
+    on: (type, listener) => { listeners.push([type, listener]); return () => {} },
+    effect: fn => fn(),
+    logger: { warn() {}, debug() {} },
+  }
+  const service = { runWindow: async () => { runs.push(1); return { verdict: 'noop', turns: [0, 1] } }, record: async () => {} }
+  startDaydreamSchedule(ctx, service)
+  const [, listener] = listeners.find(([type]) => type === 'session/event')
+  const emit = event => listener(session(log), event)
+  const flush = async () => { for (let index = 0; index < 8; index += 1) await Promise.resolve() }
+  emit({ type: 'turn/end', data: { turn: 1 } })
+  t.mock.timers.tick(91_000)
+  // One tool call per turn: below minToolCalls, so only the accumulated user turns can qualify.
+  for (const turn of [2, 3, 4]) {
+    emit({ type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: `round ${turn}` }] } })
+    emit({ type: 'tool/call', data: { name: 'bash' } })
+    emit({ type: 'turn/end', data: { turn } })
+  }
+  await flush()
+  assert.equal(runs.length, 0, 'a timer, not the event, starts the window')
+  t.mock.timers.tick(20_000)
+  await flush()
+  assert.equal(runs.length, 1, 'three accumulated user turns are enough')
 })

@@ -1,16 +1,16 @@
-/** Host half of the evolution console: read-only harness views, profile config edits, the record store. */
+/** Host half of the evolution console: read-only harness views, profile config edits, the record store, the dream chain. */
 import { isAbsolute } from 'node:path'
 import { registerEvolutionHttp } from './http.mjs'
 import { registerEvolutionInternal } from './internal.mjs'
 import { createLazyEvolutionStore } from './records.mjs'
+import { createDreamService, startDreamSchedule } from './dream.mjs'
 import { callComponent } from '../../_shared/ipc.mjs'
-import { createDreamService, startDreamSchedule, startDreamWatcher } from './dream.mjs'
-import { createDaydreamService, startDaydreamSchedule } from './daydream.mjs'
-import { createDreamLauncher } from './dream-session.mjs'
 
 export const name = 'dsh-evolution'
-export const inject = ['webServer', 'connection', 'configEditor', 'workspaceRegistry', 'sessionPersistence', 'appReady',
-  'agents', 'agentPresets', 'permissionPresets', 'sessionTitle', 'agentDefaultModel']
+// The dream chain reads two sources it does not own: Session persistence (what the owner said)
+// and the Workspace registry (which sessions exist). `appReady` is the only sound starting point
+// for the schedule in this host.
+export const inject = ['webServer', 'connection', 'configEditor', 'workspaceRegistry', 'sessionPersistence', 'appReady']
 
 /**
  * Mount the evolution management API.
@@ -29,31 +29,20 @@ export function apply(ctx) {
     status: body => callComponent({ home: dshHome, name: 'mempalace', path: '/knowledge/status', body }),
     rollback: body => callComponent({ home: dshHome, name: 'mempalace', path: '/knowledge/rollback', body }),
   }
-  // The launcher needs the Dream service (its Session gets the domain tool) and the service needs the
-  // launcher (a request creates a Session), so each defers through the other by one call.
-  let launcher
-  const dream = createDreamService({
-    home: dshHome,
-    ctx,
-    launch: request => launcher.launch(request),
-    abandon: requestId => launcher.abandon(requestId),
-  })
-  launcher = createDreamLauncher({ ctx, dream })
-  // Daydream is the short, tool-less half: no Session, no workspace, one candidate per window at most.
-  const daydream = createDaydreamService({ home: dshHome, ctx })
+  // AutoDream v2: one tool-less completion over what the owner said, producing at most one
+  // persona proposal. The gate and its schedule are the retired engine's; nothing else is.
+  const dream = createDreamService({ home: dshHome, ctx })
+  // The interval and the readiness hook are effect-owned inside, so a reload takes them down.
   startDreamSchedule(ctx, dream)
-  startDreamWatcher(ctx, dream)
-  startDaydreamSchedule(ctx, daydream)
-  const disposeHttp = registerEvolutionHttp(ctx, { dshHome, store, publishOwner, dream, daydream })
+  const disposeHttp = registerEvolutionHttp(ctx, { dshHome, store, publishOwner, dream })
   // Cross-domain candidates arrive over the same loopback component channel the
   // console already publishes to; nothing here opens the database either.
-  const disposeInternal = registerEvolutionInternal(ctx, dshHome, store, dream, daydream)
+  const disposeInternal = registerEvolutionInternal(ctx, dshHome, store)
   ctx.effect(() => async () => {
     disposeInternal()
     disposeHttp()
-    await launcher.dispose()
     return store.close()
-  }, 'dsh-evolution: dispose component IPC, HTTP API, Dream Sessions and record store')
+  }, 'dsh-evolution: dispose component IPC, HTTP API and record store')
 }
 
 export default { name, inject, apply }
