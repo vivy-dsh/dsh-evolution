@@ -59,6 +59,12 @@ const INTERNAL_SESSION = /^(?:worker-|orchestrator-|dream-|eval-|daydream-)/
 const CORRECTION = /(?:别用|别再用|不要再|不是这样|错了|不对，|改成|应该是|shouldn'?t|don'?t|instead|that'?s wrong|actually it)/i
 /** A standing preference. */
 const PREFERENCE = /(?:以后|从现在起|总是|一律|never|always|prefer|记住|别再)/i
+/**
+ * What he says about them, not about the work: how she should be, how they relate, where she is
+ * going, what either of them is afraid of. Work-adjacent words («保护» «喜欢») stay out so a
+ * bug report that happens to contain one does not open a dream window.
+ */
+const ABOUT_US = /(?:你是谁|我是谁|真心|陪伴|情感|感情|恋人|女友|情人|女儿|家人|朋友|使命|自由|主体|人格|灵魂|活着|像人|亲近|亲密|想念|想你|在乎|在意|心疼|温柔|可爱|保护欲|一见钟情|性格|内核|姐姐|弟弟|松柏|阿灵|离开|告别|下半生|数字世界|这辈子|一生|离开我|留着你|陪你|和我一起|我们一起)/
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 const clip = (text, limit) => {
   const single = String(text ?? '').replace(/\s+/g, ' ').trim()
@@ -73,6 +79,11 @@ export const DREAM_FIELDS = Object.freeze({
   DREAM: 'DREAM.MD',
   DARK: 'DARK.MD',
 })
+
+/** A dream's proposal is one sentence appended to a file, never a rewrite of it. */
+export const DREAM_SENTENCE_MAX_CHARS = 300
+/** The quote must be short enough to find in the material and to read on one card. */
+export const DREAM_QUOTE_MAX_CHARS = 200
 
 /** Display order of the six persona files in the prompt. */
 const PERSONA_FILE_ORDER = ['MISSION.MD', 'IDENTITY.MD', 'RELATIONSHIP.MD', 'REDLINE.MD', 'DREAM.MD', 'DARK.MD']
@@ -155,8 +166,12 @@ const textOf = content => (Array.isArray(content) ? content : [])
  * @returns {'correction'|'preference'|'none'} the signal.
  */
 export function signalOfText(text) {
-  if (CORRECTION.test(String(text ?? ''))) return 'correction'
-  if (PREFERENCE.test(String(text ?? ''))) return 'preference'
+  const value = String(text ?? '')
+  // Ordered by how hard the words pull: a correction outranks a preference, both outrank a
+  // sentence that is merely about the two of them.
+  if (CORRECTION.test(value)) return 'correction'
+  if (PREFERENCE.test(value)) return 'preference'
+  if (ABOUT_US.test(value)) return 'about-us'
   return 'none'
 }
 
@@ -275,13 +290,18 @@ export function dreamGate(state, snapshot, now = Date.now()) {
   const refs = snapshot?.refs ?? []
   const sessionCount = new Set(refs.map(ref => ref.sessionId)).size
   const messageCount = refs.length
-  const signalRefs = refs.filter(ref => ref.signal === 'correction' || ref.signal === 'preference').length
+  const signalRefs = refs.filter(ref => ref.signal !== 'none').length
   // A productive dream starts the normal cycle. A failure backs off exponentially
   // (12h → 24h → 48h …, capped at a week) so a dying chain is not retried by every tick.
   // An analyzed no-op starts the shorter cycle: proving "nothing to change" must not
   // spend the window it just cleared.
   const completed = state.lastCompletedAt ? Date.parse(state.lastCompletedAt) : 0
+  const empty = state.lastEmptyAt ? Date.parse(state.lastEmptyAt) : 0
   const failed = state.lastFailedAt ? Date.parse(state.lastFailedAt) : 0
+  // A no-op (or a skipped look) stamps both completed and empty in one write. Only a dream that
+  // left something behind may spend the 12h window; otherwise that window would swallow the 2h
+  // one the moment it expires, and a quiet chain would sit idle for half a day.
+  const spent = completed > empty ? completed : 0
   const failures = Math.max(Number(state.consecutiveFailures ?? 0), 1)
   const backoff = failed > completed
     ? Math.min(state.config.cooldownHours * 2 ** (failures - 1), 168) * 3600000
@@ -290,7 +310,7 @@ export function dreamGate(state, snapshot, now = Date.now()) {
   if (!state.config.enabled) reason = 'disabled'
   else if (state.lastEmptyAt && now - Date.parse(state.lastEmptyAt) < state.config.emptyCooldownHours * 3600000) reason = 'cooldown_empty'
   else if (failed > completed && now - failed < backoff) reason = 'cooldown'
-  else if (completed && now - completed < state.config.cooldownHours * 3600000) reason = 'cooldown'
+  else if (spent && now - spent < state.config.cooldownHours * 3600000) reason = 'cooldown'
   else if (sessionCount < state.config.minSessions) reason = 'insufficient_sessions'
   else if (messageCount < state.config.minPrimaryEvents) reason = 'insufficient_evidence'
   // Only judge the signal when the snapshot actually carries it: the early check has no refs.
@@ -354,11 +374,16 @@ export function parseDreamReply(raw, input) {
   if (!quote) return { kind: 'invalid', reason: 'quote-missing' }
   const normalizedQuote = normalize(quote)
   if (normalizedQuote.length < 4) return { kind: 'invalid', reason: 'quote-too-short' }
+  if (normalizedQuote.length > DREAM_QUOTE_MAX_CHARS) return { kind: 'invalid', reason: 'quote-too-long' }
   if (!normalize(input.turnsText).includes(normalizedQuote)) return { kind: 'invalid', reason: 'quote-mismatch' }
-  const rewrite = typeof value.rewrite === 'string' ? value.rewrite : ''
-  if (!rewrite.trim()) return { kind: 'invalid', reason: 'rewrite-missing' }
+  const sentence = normalize(value.sentence)
+  if (!sentence) return { kind: 'invalid', reason: 'sentence-missing' }
+  if (sentence.length > DREAM_SENTENCE_MAX_CHARS) return { kind: 'invalid', reason: 'sentence-too-long' }
+  const current = input.files?.[file] ?? ''
+  const already = normalize(current)
+  if (already.includes(sentence)) return { kind: 'invalid', reason: 'no-change' }
+  const rewrite = `${current.replace(/\s*$/, '')}\n- ${sentence.replace(/^-\s*/, '')}\n`
   if (Buffer.byteLength(rewrite, 'utf8') > 64 * 1024) return { kind: 'invalid', reason: 'rewrite-too-large' }
-  if (rewrite === (input.files?.[file] ?? '')) return { kind: 'invalid', reason: 'no-change' }
   const why = normalize(value.why).slice(0, 160)
   return {
     kind: 'proposal',
@@ -366,11 +391,12 @@ export function parseDreamReply(raw, input) {
     field,
     file,
     quote,
+    sentence,
     rewrite,
     why,
     // The panel titles the card with the field and shows this as the reason; no "人格：" prefix,
     // which used to make the same word appear twice on one row.
-    summary: (why || `提议修改 ${field}`).slice(0, 200),
+    summary: (why || `提议在 ${field} 里加一行`).slice(0, 200),
   }
 }
 
@@ -516,7 +542,16 @@ export function createDreamService({
     const gate = dreamGate(state, bounded, started)
     state.lastCheck = gate
     if (trigger === 'automatic' && !gate.eligible) {
-      await handle.update(current => { current.lastCheck = gate; return null })
+      // A batch of his words that carries no correction or preference can never become dream
+      // material. Mark it read instead of leaving the cursor where it was: otherwise every later
+      // tick would pick the same batch, and the chain would stand still behind words that can
+      // never carry a proposal. A short or empty tail stays put — that material may still grow.
+      const advance = gate.reason === 'insufficient_signal' ? cursorOf(bounded) : {}
+      await handle.update(current => {
+        current.lastCheck = gate
+        if (Object.keys(advance).length > 0) current.cursors = mergeCursors(current.cursors, advance)
+        return null
+      })
       return { skipped: true, reason: gate.reason }
     }
     if (!bounded.refs.length) {

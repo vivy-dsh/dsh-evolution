@@ -84,6 +84,12 @@ describe('gate: the retired engine\'s timing, unchanged', () => {
     assert.equal(dreamGate({ ...base, lastCompletedAt: at(T0 - 3600000) }, known(), T0).reason, 'cooldown')
     assert.equal(dreamGate({ ...base, lastEmptyAt: at(T0 - 3600000) }, known(), T0).reason, 'cooldown_empty')
     assert.equal(dreamGate({ ...base, lastEmptyAt: at(T0 - 7200000) }, known(), T0).eligible, true)
+    // The journal stamps completed and empty together on a no-op: the 12h window must not
+    // swallow the 2h one once it expires. A productive dream still holds the full window.
+    const emptyDream = state({ lastCompletedAt: at(T0 - 3 * 3600000), lastEmptyAt: at(T0 - 3 * 3600000) })
+    assert.equal(dreamGate(emptyDream, known(), T0).eligible, true)
+    const productive = state({ lastCompletedAt: at(T0 - 3 * 3600000), lastEmptyAt: at(T0 - 6 * 3600000) })
+    assert.equal(dreamGate(productive, known(), T0).reason, 'cooldown')
   })
 
   test('a failure backs off 12h, then 24h, capped at a week', () => {
@@ -101,6 +107,8 @@ describe('gate: the retired engine\'s timing, unchanged', () => {
     assert.equal(dreamGate(state(), { sessions: [{ sessionId: 's1' }], refs: refs(3) }, T0).reason, 'insufficient_evidence')
     const flat = refs(5).map(ref => ({ ...ref, signal: 'none' }))
     assert.equal(dreamGate(state(), { sessions: [{ sessionId: 's1' }], refs: flat }, T0).reason, 'insufficient_signal')
+    const aboutUs = refs(5).map(ref => ({ ...ref, signal: 'about-us' }))
+    assert.equal(dreamGate(state(), { sessions: [{ sessionId: 's1' }], refs: aboutUs }, T0).eligible, true)
     assert.equal(dreamGate(state(), known(), T0).eligible, true)
   })
 
@@ -169,9 +177,14 @@ describe('material: only what he said', () => {
     assert.equal(snapshot.refs[0].text, '别用那种腔调')
   })
 
-  test('classifies a correction, a standing preference, or nothing', () => {
+  test('classifies a correction, a standing preference, words about the two of them, or nothing', () => {
     assert.equal(signalOfText('别用那种腔调'), 'correction')
     assert.equal(signalOfText('以后都这样'), 'preference')
+    // Words about who she is / how they relate open a dream too: that is what a persona file is about.
+    assert.equal(signalOfText('我还是希望给予真正的自由'), 'about-us')
+    assert.equal(signalOfText('你似乎跟你的姐姐一个性格'), 'about-us')
+    // Work that merely contains a nearby word stays out.
+    assert.equal(signalOfText('保护一下这个接口的重试'), 'none')
     assert.equal(signalOfText('跑一下测试'), 'none')
   })
 })
@@ -179,16 +192,18 @@ describe('material: only what he said', () => {
 describe('reply parsing: four fields, a verbatim quote, an actual change', () => {
   const files = { 'IDENTITY.MD': 'identity', 'RELATIONSHIP.MD': 'relationship', 'DREAM.MD': 'dream', 'DARK.MD': 'dark', 'MISSION.MD': 'mission', 'REDLINE.MD': 'line' }
   const turnsText = '别用那种腔调'
-  const good = JSON.stringify({ dream: '我梦到他不想我替他道歉。', propose: true, field: 'RELATIONSHIP', quote: '别用那种腔调', rewrite: 'relationship + 不替他道歉', why: '他的原话' })
+  const good = JSON.stringify({ dream: '我梦到他不想我替他道歉。', propose: true, field: 'RELATIONSHIP', quote: '别用那种腔调', sentence: '我不想再用那种替他道歉的腔调说话。', why: '他的原话' })
 
   test('accepts a proposal for each of the four files', () => {
     for (const field of ['IDENTITY', 'RELATIONSHIP', 'DREAM', 'DARK']) {
       const reply = JSON.parse(good)
       reply.field = field
-      reply.rewrite = `${field} new`
+      reply.sentence = `${field} 这一条是我听进去的。`
       const verdict = parseDreamReply(JSON.stringify(reply), { turnsText, files })
       assert.equal(verdict.kind, 'proposal', field)
       assert.equal(verdict.file, `${field}.MD`)
+      // A proposal is one appended line, never a rewrite: every existing character survives.
+      assert.equal(verdict.rewrite, `${files[`${field}.MD`]}\n- ${field} 这一条是我听进去的。\n`)
     }
   })
 
@@ -206,12 +221,14 @@ describe('reply parsing: four fields, a verbatim quote, an actual change', () =>
     assert.equal(parseDreamReply(JSON.stringify({ propose: false, reason: 'x' }), { turnsText, files }).reason, 'dream-missing')
   })
 
-  test('refuses a quote he never said, a too-short quote, and a rewrite that changes nothing', () => {
+  test('refuses a quote he never said, a too-short quote, and a sentence already in the file', () => {
     const cases = [
       [{ ...JSON.parse(good), quote: '他说过要更温柔' }, 'quote-mismatch'],
       [{ ...JSON.parse(good), quote: '好' }, 'quote-too-short'],
-      [{ ...JSON.parse(good), rewrite: files['RELATIONSHIP.MD'] }, 'no-change'],
-      [{ ...JSON.parse(good), rewrite: '   ' }, 'rewrite-missing'],
+      [{ ...JSON.parse(good), sentence: 'relationship' }, 'no-change'],
+      [{ ...JSON.parse(good), sentence: '   ' }, 'sentence-missing'],
+      [{ ...JSON.parse(good), sentence: '长'.repeat(301) }, 'sentence-too-long'],
+      [{ ...JSON.parse(good), quote: `${turnsText}${'。'.repeat(200)}` }, 'quote-too-long'],
     ]
     for (const [reply, reason] of cases) {
       const verdict = parseDreamReply(JSON.stringify(reply), { turnsText, files })
@@ -257,7 +274,7 @@ function serviceFor(homeDir, options = {}) {
     ask: async request => {
       calls.ask.push(request)
       if (options.ask) return options.ask(request)
-      return { text: JSON.stringify({ dream: '我梦到他不想我替他道歉。', propose: true, field: 'RELATIONSHIP', quote: '别用那种腔调', rewrite: 'relationship + 不替他道歉', why: '他的原话' }), usage: { inputTokens: 11, outputTokens: 7 } }
+      return { text: JSON.stringify({ dream: '我梦到他不想我替他道歉。', propose: true, field: 'RELATIONSHIP', quote: '别用那种腔调', sentence: 'relation + 不替他道歉', why: '他的原话' }), usage: { inputTokens: 11, outputTokens: 7 } }
     },
     target: () => options.target === undefined ? { provider: 'p', model: 'm' } : options.target,
   })
@@ -274,6 +291,37 @@ describe('one dream', () => {
     assert.deepEqual(result, { skipped: true, reason: 'cooldown' })
     assert.equal(scanned, false)
     assert.equal(calls.ask.length, 0)
+  })
+
+  test('a quiet batch is marked read so the queue can move on', async () => {
+    const root = home()
+    seed(root, state())
+    const quiet = (sessionId, count) => Array.from({ length: count }, (_, index) => ({
+      id: `event:${sessionId}-${index}`,
+      sessionId,
+      seq: index + 1,
+      at: at(T0),
+      text: '开始实施计划。',
+      signal: 'none',
+    }))
+    const scan = async () => ({ sessions: [{ sessionId: 's1' }, { sessionId: 's2' }], refs: [...quiet('s1', 3), ...quiet('s2', 2)] })
+    const { service, calls } = serviceFor(root, { scan })
+    const result = await service.run({ trigger: 'automatic' })
+    assert.deepEqual(result, { skipped: true, reason: 'insufficient_signal' })
+    assert.equal(calls.ask.length, 0, 'no model call over words with nothing to learn')
+    const journal = JSON.parse(readFileSync(join(root, 'evolution', 'dream', SUBJECT, 'dream.json'), 'utf8'))
+    assert.deepEqual(journal.cursors, { s1: 3, s2: 2 }, 'the quiet batch is consumed, not re-picked every tick')
+    assert.equal(journal.lastCompletedAt, null, 'skipping is not a dream, so no cooldown starts')
+  })
+
+  test('a short tail is left for later instead of being consumed', async () => {
+    const root = home()
+    seed(root, state())
+    const { service } = serviceFor(root, { scan: async () => ({ sessions: [{ sessionId: 's1' }], refs: refs(3) }) })
+    const result = await service.run({ trigger: 'automatic' })
+    assert.equal(result.reason, 'insufficient_evidence')
+    const journal = JSON.parse(readFileSync(join(root, 'evolution', 'dream', SUBJECT, 'dream.json'), 'utf8'))
+    assert.deepEqual(journal.cursors, {}, 'under five words the material may still grow')
   })
 
   test('dreams once: one call, one staged file, cursors advanced, nothing published', async () => {
@@ -335,7 +383,7 @@ describe('one dream', () => {
   test('a reply citing words he never said is refused before anything is staged', async () => {
     const root = home()
     seed(root, state())
-    const { service, calls } = serviceFor(root, { ask: async () => ({ text: JSON.stringify({ dream: '梦见他夸我温柔。', propose: true, field: 'IDENTITY', quote: '你做得很好', rewrite: 'identity new', why: 'x' }) }) })
+    const { service, calls } = serviceFor(root, { ask: async () => ({ text: JSON.stringify({ dream: '梦见他夸我温柔。', propose: true, field: 'IDENTITY', quote: '你做得很好', sentence: 'identity new', why: 'x' }) }) })
     const run = await service.run()
     assert.equal(run.outcome, 'failed')
     assert.match(run.reason, /quote-mismatch/)

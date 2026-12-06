@@ -44,9 +44,12 @@ window.__ModuleLoader__.load({
     const KINDS = ['prompt', 'memory', 'skill', 'subagent']
     const TABS = [
       ['overview', '概览'],
-      // 白日梦 reads the harness's own journal now: the retired window engine only shows up as an
-      // archive count. The engine itself is gone.
+      // 白日梦 is the capability side: continual-harness's auto-refine gate, its refinements and the
+      // skills it published. The retired window engine only shows up as an archive count.
       ['daydream', '白日梦'],
+      // AutoDream is the persona side: it only ever proposes IDENTITY / RELATIONSHIP / DREAM / DARK
+      // edits and never touches capability. Two chains, two tabs — merging them read as one chain.
+      ['dream', 'AutoDream'],
       // One 审批 tab for every owner (harness skills / laputa personas / memory pins). The older
       // approval-only tab was a strict subset of this board, so it was deleted instead of kept.
       ['approvals', '审批'],
@@ -1001,10 +1004,6 @@ window.__ModuleLoader__.load({
     function DaydreamTab({ refreshKey, notify }) {
       const [data, setData] = useState(null)
       const [harnessRoot, setHarnessRoot] = useState('')
-      const [dreamState, setDreamState] = useState(null)
-      const [dreamError, setDreamError] = useState('')
-      const [dreaming, setDreaming] = useState(false)
-      const [dreamNote, setDreamNote] = useState('')
       const [error, setError] = useState('')
       // The harness home is only needed by the empty state; a failed status read must not cost the page.
       const load = useCallback(async signal => {
@@ -1019,30 +1018,11 @@ window.__ModuleLoader__.load({
           setError('')
         } catch (failure) { if (!signal?.aborted) setError(failure.message) }
       }, [])
-      // The dream journal is its own read: a chain that is down must not blank the whole page.
-      const loadDream = useCallback(async signal => {
-        setDreamError('')
-        try {
-          const result = await request('/dream', undefined, signal)
-          if (!signal?.aborted) setDreamState(result)
-        } catch (failure) { if (!signal?.aborted) setDreamError(failure.message) }
-      }, [])
       useEffect(() => {
         const controller = new AbortController()
         void load(controller.signal)
-        void loadDream(controller.signal)
         return () => controller.abort()
-      }, [load, loadDream, refreshKey])
-      async function runDream() {
-        setDreaming(true); setDreamNote(''); setError('')
-        try {
-          const result = await request('/dream/run', {})
-          setDreamNote(result?.outcome
-            ? `本次：${DREAM_OUTCOME_LABELS[result.outcome] ?? result.outcome}${result.reason ? ` · ${result.reason}` : ''}`
-            : `没有做梦：${DREAM_GATE_LABELS[result?.reason] ?? result?.reason ?? '未知原因'}`)
-          await loadDream()
-        } catch (failure) { setError(failure.message) } finally { setDreaming(false) }
-      }
+      }, [load, refreshKey])
       if (!data && !error) return h('p', { className: 'evo-hint' }, '正在读取白日梦…')
       // A failed read is not an empty one: never say "还没有发生过精炼" when the API did not answer.
       if (!data) return h(Failure, { error, onRetry: () => { void load() } })
@@ -1051,40 +1031,9 @@ window.__ModuleLoader__.load({
       const running = Number.isFinite(lastAt) && Date.now() - lastAt < 24 * 60 * 60 * 1000
       const refinements = Array.isArray(data?.refinements) ? data.refinements : []
       const live = Array.isArray(data?.live) ? data.live : []
-      const dream = data?.archive?.dream ?? {}
       const daydream = data?.archive?.daydream ?? {}
       return h(React.Fragment, null,
         h(Failure, { error, onRetry: () => { void load() } }),
-        // AutoDream v2: what the chain has been dreaming, and one button to dream now.
-        h(Card, {
-          title: '最近的梦',
-          actions: h(React.Fragment, null,
-            button(dreaming ? '做梦中…' : '现在做一次梦', () => { void runDream() }, { kind: 'primary', disabled: dreaming }),
-            button('刷新', () => { void loadDream() }, { kind: 'quiet', disabled: dreaming })),
-        },
-        dreamError ? h(Failure, { error: dreamError, onRetry: () => { void loadDream() } }) : null,
-        dreamState
-          ? h(React.Fragment, null,
-            h('p', null, `下次做梦：${dreamGateText(dreamState.gate)}`),
-            h('div', { className: 'evo-meta' },
-              h('span', null, `已记录的会话 ${dreamState.sessions ?? 0} 个`),
-              h('span', null, dreamState.config?.enabled === false ? '做梦已关闭' : `冷却 ${dreamState.config?.cooldownHours ?? 12} 小时`),
-              h('span', null, `上限 ${dreamState.config?.maxRefs ?? 300} 条原话 / ${dreamState.config?.maxSessions ?? 6} 个会话`)),
-            dreamNote ? h('p', { className: 'evo-hint', role: 'status' }, dreamNote) : null,
-            (dreamState.runs ?? []).length
-              ? h('div', { className: 'evo-list' }, dreamState.runs.map(run => h('div', { key: run.id, className: 'evo-rec' },
-                h('div', { className: 'evo-row between' },
-                  h('strong', null, run.dream || '（这次没有留下叙述）'),
-                  h(Badge, { kind: run.outcome === 'failed' ? 'error' : run.outcome === 'dreamed' ? 'ok' : '' }, DREAM_OUTCOME_LABELS[run.outcome] ?? run.outcome)),
-                h('div', { className: 'evo-meta' },
-                  h('span', null, fmtTime(run.at)),
-                  h('span', null, `${run.refs?.sessions ?? 0} 会话 / ${run.refs?.messages ?? 0} 条原话`),
-                  run.field ? h('span', null, `人格 · ${run.field}`) : null,
-                  run.candidateId ? h('span', null, '已进人格面板，等人批') : null,
-                  run.trigger === 'manual' ? h('span', null, '手动触发') : null),
-                run.outcome !== 'dreamed' && run.reason ? h('p', { className: 'evo-hint' }, run.reason) : null)))
-              : h(Empty, null, '还没有做过梦。它每 15 分钟检查一次，满足条件（冷却结束 + 有新的原话）后自己做一次；也可以点上面的按钮立刻做一次。'))
-          : h('p', { className: 'evo-hint' }, '正在读取做梦记录…')),
         h(Card, { title: '运行状态', actions: button('刷新', () => { void load() }, { kind: 'quiet' }) },
           gate.lastVerdict
             ? h(React.Fragment, null,
@@ -1120,9 +1069,84 @@ window.__ModuleLoader__.load({
                 h('span', null, `发布于 ${fmtTime(item.publishedAt)}`),
                 item.bundleDigest ? h('span', { className: 'evo-mono' }, shortId(item.bundleDigest, 12)) : null))))
             : h(Empty, null, '还没有已发布的技能；在「审批」中批准候选后，这里才会出现。')),
+        h('p', { className: 'evo-hint' },
+          `归档（旧实现，只读）：旧白日梦窗口 ${archiveCount(daydream.windows, daydream.sizeBytes, '个')}（最后 ${fmtTime(daydream.lastAt)}）。这份是 2026-12-03 退役时的历史档案，不会再新增。人格链（AutoDream）在「AutoDream」页，不在这张能力表里。`))
+    }
+
+    function DreamTab({ refreshKey, notify }) {
+      const [state, setState] = useState(null)
+      const [archive, setArchive] = useState(null)
+      const [error, setError] = useState('')
+      const [dreaming, setDreaming] = useState(false)
+      const [note, setNote] = useState('')
+      // The journal and the retired request archive are two reads: the archive only decorates the
+      // footer, so a failed archive read must not blank the dreams themselves.
+      const load = useCallback(async signal => {
+        try {
+          const [journal, board] = await Promise.all([
+            request('/dream', undefined, signal),
+            request('/daydream', undefined, signal).catch(() => null),
+          ])
+          if (signal?.aborted) return
+          setState(journal)
+          setArchive(board?.archive?.dream ?? null)
+          setError('')
+        } catch (failure) { if (!signal?.aborted) setError(failure.message) }
+      }, [])
+      useEffect(() => {
+        const controller = new AbortController()
+        void load(controller.signal)
+        return () => controller.abort()
+      }, [load, refreshKey])
+      async function runDream() {
+        setDreaming(true); setNote(''); setError('')
+        try {
+          const result = await request('/dream/run', {})
+          setNote(result?.outcome
+            ? `本次：${DREAM_OUTCOME_LABELS[result.outcome] ?? result.outcome}${result.reason ? ` · ${result.reason}` : ''}`
+            : `没有做梦：${DREAM_GATE_LABELS[result?.reason] ?? result?.reason ?? '未知原因'}`)
+          await load()
+        } catch (failure) { setError(failure.message) } finally { setDreaming(false) }
+      }
+      if (!state && !error) return h('p', { className: 'evo-hint' }, '正在读取 AutoDream…')
+      if (!state) return h(Failure, { error, onRetry: () => { void load() } })
+      const old = archive ?? {}
+      return h(React.Fragment, null,
+        h(Failure, { error, onRetry: () => { void load() } }),
+        h('p', { className: 'evo-hint' },
+          '这条链只改人格（IDENTITY / RELATIONSHIP / DREAM / DARK），不碰能力；提案往文件末尾追加一行，进「人格 → 提案」等人批。能力那一侧在「白日梦」页。'),
+        h(Card, {
+          title: '最近的梦',
+          actions: h(React.Fragment, null,
+            button(dreaming ? '做梦中…' : '现在做一次梦', () => { void runDream() }, { kind: 'primary', disabled: dreaming }),
+            button('刷新', () => { void load() }, { kind: 'quiet', disabled: dreaming })),
+        },
+        state
+          ? h(React.Fragment, null,
+            h('p', null, `下次做梦：${dreamGateText(state.gate)}`),
+            h('div', { className: 'evo-meta' },
+              h('span', null, `已记录的会话 ${state.sessions ?? 0} 个`),
+              h('span', null, state.config?.enabled === false ? '做梦已关闭' : `冷却 ${state.config?.cooldownHours ?? 12}h / 空梦 ${state.config?.emptyCooldownHours ?? 2}h`),
+              h('span', null, `上限 ${state.config?.maxRefs ?? 300} 条原话 / ${state.config?.maxSessions ?? 6} 个会话`)),
+            note ? h('p', { className: 'evo-hint', role: 'status' }, note) : null,
+            (state.runs ?? []).length
+              ? h('div', { className: 'evo-list' }, state.runs.map(run => h('div', { key: run.id, className: 'evo-rec' },
+                h('div', { className: 'evo-row between' },
+                  h('strong', null, run.dream || '（这次没有留下叙述）'),
+                  h(Badge, { kind: run.outcome === 'failed' ? 'error' : run.outcome === 'dreamed' ? 'ok' : '' }, DREAM_OUTCOME_LABELS[run.outcome] ?? run.outcome)),
+                h('div', { className: 'evo-meta' },
+                  h('span', null, fmtTime(run.at)),
+                  h('span', null, `${run.refs?.sessions ?? 0} 会话 / ${run.refs?.messages ?? 0} 条原话`),
+                  run.field ? h('span', null, `人格 · ${run.field}`) : null,
+                  run.sentence ? h('span', null, '追加一行') : null,
+                  run.candidateId ? h('span', null, '已进人格面板，等人批') : null,
+                  run.trigger === 'manual' ? h('span', null, '手动触发') : null),
+                run.outcome !== 'dreamed' && run.reason ? h('p', { className: 'evo-hint' }, run.reason) : null)))
+              : h(Empty, null, '还没有做过梦。它每 15 分钟检查一次，满足条件（冷却结束 + 有新的原话）后自己做一次；也可以点上面的按钮立刻做一次。'))
+          : h('p', { className: 'evo-hint' }, '正在读取做梦记录…')),
         h(DreamPromptCard, { refreshKey, notify }),
         h('p', { className: 'evo-hint' },
-          `归档（旧实现，只读）：旧 AutoDream 请求 ${archiveCount(dream.requests, dream.sizeBytes, '条')}（最后 ${fmtTime(dream.lastAt)}）· 旧白日梦窗口 ${archiveCount(daydream.windows, daydream.sizeBytes, '个')}（最后 ${fmtTime(daydream.lastAt)}）。这两份是 2026-12-03 退役时的历史档案，不会再新增；当前这条链的记录在上面「最近的梦」里。`))
+          `归档（旧实现，只读）：旧 AutoDream 请求 ${archiveCount(old.requests, old.sizeBytes, '条')}（最后 ${fmtTime(old.lastAt)}）。2026-12-03 退役时的历史档案，不会再新增；当前这条链的记录在上面「最近的梦」里。`))
     }
 
     function EvolutionPanel() {
@@ -1154,6 +1178,7 @@ window.__ModuleLoader__.load({
       let content = null
       if (tab === 'overview') content = h(OverviewTab, { refreshKey, refreshStatus })
       else if (tab === 'daydream') content = h(DaydreamTab, { refreshKey, notify })
+      else if (tab === 'dream') content = h(DreamTab, { refreshKey, notify })
       else if (tab === 'approvals') content = h(ApprovalBoard, { refreshKey })
       else if (tab === 'entries') content = h(EntriesTab, { refreshKey, notify })
       else if (tab === 'benchmark') content = h(BenchmarkTab, { refreshKey })
