@@ -262,6 +262,12 @@ export function registerEvolutionHttp(ctx, { dshHome, store, publishOwner, dream
               lastVerdict: last?.outcome ?? null,
               lastAt: last?.timestamp ?? null,
               lastReason: last?.rationale ?? '',
+              // Which conversation and which turn the verdict is about: a turn
+              // tail can then show it once, under that turn, instead of echoing
+              // the newest verdict under every later turn. Absent on older rows
+              // written before the harness recorded a turn.
+              lastSessionId: last?.sessionId ?? null,
+              lastTurn: typeof last?.turn === 'number' ? last.turn : null,
               reviews: reviews.length,
             }
             : { lastVerdict: null }
