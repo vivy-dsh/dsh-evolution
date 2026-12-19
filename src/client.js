@@ -5,6 +5,26 @@ window.__ModuleLoader__.load({
     const { createElement: h, useCallback, useEffect, useRef, useState } = React
     const API = '/dsh-evolution/api'
 
+    /* Developer mode off hides the evolution settings row. The Host flag is
+       mirrored on <html>; an absent attribute is companion mode. */
+    function developerModeOff() {
+      return false
+    }
+
+    function useDeveloperModeOff() {
+      const [off, setOff] = useState(developerModeOff())
+      useEffect(() => {
+        if (typeof document === 'undefined' || !document.documentElement) return undefined
+        if (typeof MutationObserver === 'undefined') return undefined
+        const read = () => setOff(developerModeOff())
+        const observer = new MutationObserver(read)
+        observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-diva-developer-mode'] })
+        read()
+        return () => observer.disconnect()
+      }, [])
+      return off
+    }
+
     async function request(path, body, signal) {
       const res = await fetch(`${API}${path}`, body === undefined ? { signal } : {
         method: 'POST',
@@ -49,7 +69,7 @@ window.__ModuleLoader__.load({
       ['daydream', '白日梦'],
       // AutoDream is the persona side: it only ever proposes IDENTITY / RELATIONSHIP / DREAM / DARK
       // edits and never touches capability. Two chains, two tabs — merging them read as one chain.
-      ['dream', 'AutoDream'],
+      ['dream', '黑日梦'],
       // One 审批 tab for every owner (harness skills / laputa personas / memory pins). The older
       // approval-only tab was a strict subset of this board, so it was deleted instead of kept.
       ['approvals', '审批'],
@@ -867,7 +887,7 @@ window.__ModuleLoader__.load({
 
     // The gate stores English enum values; the page reads Chinese.
     const GATE_VERDICT_LABELS = {
-      approved: '已应用', declined: '已拒绝', failed: '执行失败', assessed: '已评估', deferred: '已延后',
+      approved: '已应用', declined: '技能侧无事可记', failed: '执行失败', assessed: '已评估', deferred: '已延后',
     }
 
     /**
@@ -1001,19 +1021,33 @@ window.__ModuleLoader__.load({
         : null)
     }
 
+    /** 「人格 → 进化提案」里还有多少条待批；读不到就说不知道（null），不报 0。 */
+    async function readPersonaPending(signal) {
+      try {
+        const response = await fetch('/dsh-laputa/api/candidates', { credentials: 'same-origin', signal })
+        if (!response.ok) return null
+        const body = await response.json()
+        const list = Array.isArray(body?.candidates) ? body.candidates : []
+        return list.filter((candidate) => candidate?.status === 'pending').length
+      } catch { return null }
+    }
+
     function DaydreamTab({ refreshKey, notify }) {
       const [data, setData] = useState(null)
+      const [personaPending, setPersonaPending] = useState(null)
       const [harnessRoot, setHarnessRoot] = useState('')
       const [error, setError] = useState('')
       // The harness home is only needed by the empty state; a failed status read must not cost the page.
       const load = useCallback(async signal => {
         try {
-          const [result, status] = await Promise.all([
+          const [result, status, persona] = await Promise.all([
             request('/daydream', undefined, signal),
             request('/status', undefined, signal).catch(() => null),
+            readPersonaPending(signal),
           ])
           if (signal?.aborted) return
           setData(result)
+          setPersonaPending(persona)
           setHarnessRoot(typeof status?.harnessRoot === 'string' ? status.harnessRoot : '')
           setError('')
         } catch (failure) { if (!signal?.aborted) setError(failure.message) }
@@ -1044,6 +1078,10 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'evo-meta' }, `近期复审 ${gate.reviews ?? 0} 次`)),
               gate.lastReason ? h('p', { className: 'evo-hint' }, gate.lastReason) : null)
             : h(Empty, null, `进化由 continual-harness 驱动（数据在 ${harnessRoot || 'continual-harness 数据根目录'}）。这里没有数据表示还没有发生过精炼，不是功能坏了。`)),
+        personaPending !== null && personaPending > 0
+          ? h(Card, { title: '人格提案' },
+            h('p', null, `${personaPending} 条人格提案待批——它们只从「人格 → 进化提案」批准；这一页管的是能力侧自动精炼，不会替你决定人格提案。`))
+          : null,
         h(Card, { title: '最近精炼' },
           refinements.length
             ? h('div', { className: 'evo-list' }, refinements.slice(0, 20).map((record, index) => h('div', {
@@ -1070,11 +1108,12 @@ window.__ModuleLoader__.load({
                 item.bundleDigest ? h('span', { className: 'evo-mono' }, shortId(item.bundleDigest, 12)) : null))))
             : h(Empty, null, '还没有已发布的技能；在「审批」中批准候选后，这里才会出现。')),
         h('p', { className: 'evo-hint' },
-          `归档（旧实现，只读）：旧白日梦窗口 ${archiveCount(daydream.windows, daydream.sizeBytes, '个')}（最后 ${fmtTime(daydream.lastAt)}）。这份是 2026-12-03 退役时的历史档案，不会再新增。人格链（AutoDream）在「AutoDream」页，不在这张能力表里。`))
+          `归档（旧实现，只读）：旧白日梦窗口 ${archiveCount(daydream.windows, daydream.sizeBytes, '个')}（最后 ${fmtTime(daydream.lastAt)}）。这份是 2026-12-03 退役时的历史档案，不会再新增。人格链（黑日梦）在「黑日梦」页，不在这张能力表里。`))
     }
 
     function DreamTab({ refreshKey, notify }) {
       const [state, setState] = useState(null)
+      const [personaPending, setPersonaPending] = useState(null)
       const [archive, setArchive] = useState(null)
       const [error, setError] = useState('')
       const [dreaming, setDreaming] = useState(false)
@@ -1083,12 +1122,14 @@ window.__ModuleLoader__.load({
       // footer, so a failed archive read must not blank the dreams themselves.
       const load = useCallback(async signal => {
         try {
-          const [journal, board] = await Promise.all([
+          const [journal, board, persona] = await Promise.all([
             request('/dream', undefined, signal),
             request('/daydream', undefined, signal).catch(() => null),
+            readPersonaPending(signal),
           ])
           if (signal?.aborted) return
           setState(journal)
+          setPersonaPending(persona)
           setArchive(board?.archive?.dream ?? null)
           setError('')
         } catch (failure) { if (!signal?.aborted) setError(failure.message) }
@@ -1108,13 +1149,14 @@ window.__ModuleLoader__.load({
           await load()
         } catch (failure) { setError(failure.message) } finally { setDreaming(false) }
       }
-      if (!state && !error) return h('p', { className: 'evo-hint' }, '正在读取 AutoDream…')
+      if (!state && !error) return h('p', { className: 'evo-hint' }, '正在读取黑日梦…')
       if (!state) return h(Failure, { error, onRetry: () => { void load() } })
       const old = archive ?? {}
       return h(React.Fragment, null,
         h(Failure, { error, onRetry: () => { void load() } }),
         h('p', { className: 'evo-hint' },
-          '这条链只改人格（IDENTITY / RELATIONSHIP / DREAM / DARK），不碰能力；提案往文件末尾追加一行，进「人格 → 提案」等人批。能力那一侧在「白日梦」页。'),
+          '这条链只改人格（IDENTITY / RELATIONSHIP / DREAM / DARK），不碰能力；提案往文件末尾追加一行，进「人格 → 提案」等人批。能力那一侧在「白日梦」页。'
+          + (personaPending !== null && personaPending > 0 ? ` 人格提案 ${personaPending} 条待批：去「人格 → 进化提案」批准。` : '')),
         h(Card, {
           title: '最近的梦',
           actions: h(React.Fragment, null,
@@ -1146,7 +1188,7 @@ window.__ModuleLoader__.load({
           : h('p', { className: 'evo-hint' }, '正在读取做梦记录…')),
         h(DreamPromptCard, { refreshKey, notify }),
         h('p', { className: 'evo-hint' },
-          `归档（旧实现，只读）：旧 AutoDream 请求 ${archiveCount(old.requests, old.sizeBytes, '条')}（最后 ${fmtTime(old.lastAt)}）。2026-12-03 退役时的历史档案，不会再新增；当前这条链的记录在上面「最近的梦」里。`))
+          `归档（旧实现，只读）：旧黑日梦请求 ${archiveCount(old.requests, old.sizeBytes, '条')}（最后 ${fmtTime(old.lastAt)}）。2026-12-03 退役时的历史档案，不会再新增；当前这条链的记录在上面「最近的梦」里。`))
     }
 
     function EvolutionPanel() {
@@ -1244,6 +1286,7 @@ window.__ModuleLoader__.load({
     }
 
     function EvolutionSettingsRow({ openPanel }) {
+      const developerOff = useDeveloperModeOff()
       const [status, setStatus] = useState(null)
       const [error, setError] = useState('')
       const load = useCallback(async () => {

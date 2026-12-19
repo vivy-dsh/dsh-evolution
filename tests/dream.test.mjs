@@ -364,6 +364,12 @@ describe('one dream', () => {
     const journal = JSON.parse(readFileSync(join(root, 'evolution', 'dream', SUBJECT, 'dream.json'), 'utf8'))
     assert.equal(journal.lastEmptyAt, at(T0))
     assert.equal(journal.cursors.s1, 5)
+    // 结算不只是写一条 run：完成时刻也要落回 journal，否则门会以为这轮还在跑。
+    assert.equal(journal.lastCompletedAt, at(T0), '零计划的梦也算完成')
+    assert.equal(journal.lastFailedAt, null, '不是失败，不写失败时间')
+    assert.equal(journal.runs.at(-1).id, run.id, '零候选也在 ledger 里留一次运行')
+    // 结算之后没有「还在跑」的状态：下一拍立刻停在短冷却上，而不是被一个未结算的运行占住。
+    assert.deepEqual(await service.checked(), { skipped: true, reason: 'cooldown_empty' })
   })
 
   test('a failed model call does not advance the cursor, and records why', async () => {
