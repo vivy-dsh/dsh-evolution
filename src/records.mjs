@@ -1470,6 +1470,10 @@ export class EvolutionRecordStore {
         provenance: candidate.provenance ?? {},
       })
     } catch (error) {
+      // A knowledge-checks failure is a definite refusal from the owner (nothing was written),
+      // not an unknown outcome: keep the owner's own code instead of hiding it behind
+      // EVOLUTION_OWNER_FAILED, and skip reconcile — the ledger has no row for this key.
+      if (error?.code === 'MEMPALACE_KNOWLEDGE_CHECKS') throw error
       committed = await this.#reconcileOwner(owner, commitKey)
       if (!committed) {
         fail('EVOLUTION_OWNER_FAILED', `MemPalace 提交 ${commitKey} 失败且结果未知`,
