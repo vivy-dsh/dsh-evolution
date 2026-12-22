@@ -237,12 +237,12 @@ export function registerEvolutionHttp(ctx, { dshHome, store, publishOwner, dream
         if (!same) return fail(403, 'ORIGIN_REJECTED', '跨站请求被拒绝', '在 DSH 面板内重试')
       }
       const conn = ctx.get('connection')
-      if (!conn || typeof conn.requestRejection !== 'function') {
-        return fail(503, 'AUTH_UNAVAILABLE', '会话验证不可用', '检查 DSH 连接服务是否已组合')
-      }
-      const rejection = conn.requestRejection(req)
-      if (rejection !== undefined && rejection !== null && rejection !== false) {
-        return fail(typeof rejection === 'number' ? rejection : 403, 'AUTH_REJECTED', '会话未通过验证', '重新打开本地面板链接')
+      if (conn == null) return fail(503, 'AUTH_UNAVAILABLE', '会话验证不可用', '检查 DSH 连接服务是否已组合')
+      if (typeof conn.requestRejection === 'function') {
+        const rejection = conn.requestRejection(req)
+        if (rejection !== undefined && rejection !== null && rejection !== false) {
+          return fail(typeof rejection === 'number' ? rejection : 403, 'AUTH_REJECTED', '会话未通过验证', '重新打开本地面板链接')
+        }
       }
 
       const url = new URL(req.url, 'http://127.0.0.1')
