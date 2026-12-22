@@ -5,10 +5,9 @@ Proposal, Validation and PublicationRecord. Everything else in this plugin is a
 read-only view of somebody else's data.
 
 `src/records.mjs` keeps those four record kinds in one append-only SQLite
-database and serves them over the plugin's loopback API. When developer mode is off
-(`<html data-diva-developer-mode>` is not `on`), this plugin's settings row renders nothing;
-the sidebar entry is hidden by `dsh-vivy-studio/sidebar-core.js` and the main panel is not
-reachable from the companion shell. The harness views
+database and serves them over the plugin's loopback API. Since 2026-12-17 developer mode
+no longer hides this plugin's settings row, the sidebar entry, or the main panel: the
+switch only keeps the project-instruction guard. The harness views
 (`src/harness.mjs`) still read `continual-harness` state directly, and
 `src/config.mjs` still edits the profile through `configEditor`.
 
